@@ -83,7 +83,10 @@ merge the `Media/` directories by copying. Prior art this borrows from:
 [natario1/whatsapp-database-merger](https://github.com/natario1/whatsapp-database-merger),
 [WhatsApp-Db-Merger](https://github.com/salozubz/WhatsApp-Db-Merger),
 SenCodeMaker's SQL fork, and
-[EkriirkE's WAMerge](https://github.com/EkriirkE/WAMerge).
+[EkriirkE's WAMerge](https://github.com/EkriirkE/WAMerge). Several fixes
+(receipt/poll-vote handling, input snapshotting, identity ambiguity guards)
+came out of reviewing an independent ChatGPT 5.6 Pro implementation of the
+same idea, kept in `Alternate implementation/` for reference.
 
 ## Development
 

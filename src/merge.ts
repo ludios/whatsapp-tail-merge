@@ -94,6 +94,11 @@ const REF_RULES: readonly { pattern: RegExp; parent: string }[] = [
 	{ pattern: /^vcard_row_id$/,                              parent: "message_vcard" },
 	{ pattern: /^message_media_interactive_annotation_row_id$/, parent: "message_media_interactive_annotation" },
 	{ pattern: /^message_poll_option_id$/,                    parent: "message_poll_option" },
+	// XXX: message_poll.correct_option_id is deliberately absent: despite the
+	// name it is an option *index*, not a message_poll_option._id — WhatsApp's
+	// protocol metadata models polls as an ordered pollOptions list with a
+	// correctOptionIndex (see Baileys' MdStorageMsgRowOpaqueData.proto), so it
+	// must be copied verbatim, never remapped.
 ];
 
 /**
@@ -409,9 +414,10 @@ export class Merger {
 					`SELECT count(*) FROM src.${quote_ident(table)} x WHERE ${where} AND ${c} > 0`,
 				);
 				if (n > 0) {
-					// XXX: no id map exists for this parent (it was not merged), so the
-					// values are copied verbatim and are only correct if both databases
-					// happen to agree on that table's ids. Seen with e.g. call_link_row_id.
+					// XXX: no id map exists for this parent (it was not merged, e.g.
+					// because one database lacks the table), so the values are copied
+					// verbatim and are only correct if both databases happen to agree
+					// on that table's ids.
 					log.warn("table {table}.{column}: {n} refs into unmerged table {parent} copied verbatim", {
 						table, column, n, parent,
 					});
