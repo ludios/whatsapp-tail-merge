@@ -147,6 +147,22 @@ const SATELLITE_MATCH_KEYS: ReadonlyMap<string, readonly string[]> = new Map([
 ]);
 
 /**
+ * Per-recipient receipt tables, keyed by (anchor, recipient): the other
+ * database may hold rows for anchors both databases share — a delivery/read
+ * receipt that arrived while only the other phone was active. Rows for
+ * these tables are also copied for *matched* anchors when the base lacks
+ * the key; WhatsApp's own UNIQUE indexes (receipt_user_index,
+ * receipt_device_index, message_add_on_receipt_device_index) are the keys,
+ * so no duplicates are possible, and the base's row wins when both devices
+ * recorded the same receipt.
+ */
+const DIFF_MERGE_TABLES: ReadonlyMap<string, readonly string[]> = new Map([
+	["receipt_user",                  ["message_row_id", "receipt_user_jid_row_id"]],
+	["receipt_device",                ["message_row_id", "receipt_device_jid_row_id"]],
+	["message_add_on_receipt_device", ["message_add_on_row_id", "receipt_device_jid_row_id"]],
+]);
+
+/**
  * A message row counts as "displayable" for chat preview purposes.
  * Condition lifted from WhatsApp-Db-Merger's fix_chat.
  * @param alias SQL alias of the message table in the surrounding query.
@@ -919,7 +935,18 @@ export class Merger {
 			this.match_satellite(table, match_key);
 		}
 		const amap = `temp.${quote_ident(`map_${anchor.parent}`)}`;
-		const where = `x.${quote_ident(anchor.column)} IN (SELECT old_id FROM ${amap} WHERE inserted = 1)`;
+		let diff_key = DIFF_MERGE_TABLES.get(table);
+		if (diff_key !== undefined && !diff_key.every((c) => columns.includes(c))) {
+			log.warn("table {table}: receipt key columns missing on one side; merging only rows of new anchors", { table });
+			diff_key = undefined;
+		}
+		// Normally a satellite row travels only with a newly inserted anchor.
+		// Receipt tables additionally copy rows of *matched* anchors when the
+		// base lacks that (anchor, recipient) key.
+		const where = diff_key === undefined
+			? `x.${quote_ident(anchor.column)} IN (SELECT old_id FROM ${amap} WHERE inserted = 1)`
+			: `x.${quote_ident(anchor.column)} IN (SELECT old_id FROM ${amap}) AND NOT EXISTS ` +
+			  `(SELECT 1 FROM main.${t} d WHERE ${diff_key.map((c) => `d.${quote_ident(c)} IS ${this.remap_expr(c).expr}`).join(" AND ")})`;
 		const total = this.scalar<number>(`SELECT count(*) FROM src.${t} x WHERE ${where}`);
 		if (total === 0) {
 			return;

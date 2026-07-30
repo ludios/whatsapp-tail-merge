@@ -66,6 +66,21 @@ function build_diverged(shared: TestMessage[], base_tail: TestMessage[], other_t
 }
 
 /**
+ * Records a user-level read receipt on an existing message.
+ * @param db Open fixture database.
+ * @param key_id key_id of the received message.
+ * @param user_raw Raw jid of the recipient the receipt is from.
+ * @param read_ts Read timestamp; receipt_timestamp is read_ts - 1.
+ */
+function add_receipt(db: Database.Database, key_id: string, user_raw: string, read_ts: number): void {
+	const m = (db.prepare(`SELECT _id FROM message WHERE key_id = ?`).get(key_id) as { _id: number })._id;
+	db.prepare(
+		`INSERT INTO receipt_user (message_row_id, receipt_user_jid_row_id, receipt_timestamp, read_timestamp)
+		 VALUES (?, ?, ?, ?)`,
+	).run(m, upsert_jid(db, user_raw), read_ts - 1, read_ts);
+}
+
+/**
  * @param paths Base/other pair to merge.
  * @returns Path of the merged database.
  */
@@ -413,6 +428,55 @@ test("a shared message stored with sender 0 on one side and NULL on the other do
 	const db = new Database(out, { readonly: true });
 	expect(db.prepare(`SELECT count(*) n FROM message WHERE key_id = 'S1'`).get()).toEqual({ n: 1 });
 	expect(db.prepare(`SELECT count(*) n FROM message`).get()).toEqual({ n: 2 });
+	db.close();
+});
+
+test("receipts for shared messages and shared reactions diff-merge; base wins on common keys", async () => {
+	const t = 10_000_000;
+	const DAVE = "444@s.whatsapp.net";
+	const shared = [{ chat_jid: ALICE, key_id: "S1", from_me: 1, timestamp: t + 1 }];
+	const paths = build_diverged(shared, [], []);
+	// The same reaction exists on both sides (pre-divergence): its add-on
+	// rows must match, not duplicate.
+	for (const path of [paths.base, paths.other]) {
+		const db = new Database(path);
+		insert_reaction(db, "S1", "R1", CAROL);
+		// Both sides know CAROL read S1, at slightly different local times.
+		add_receipt(db, "S1", CAROL, path === paths.base ? 500 : 900);
+		db.close();
+	}
+	// Only the other phone was online when BOB's read receipt and DAVE's
+	// reaction-delivery receipt arrived.
+	const other = new Database(paths.other);
+	add_receipt(other, "S1", BOB, 700);
+	{
+		const r1 = (other.prepare(`SELECT _id FROM message_add_on WHERE key_id = 'R1'`).get() as { _id: number })._id;
+		other.prepare(
+			`INSERT INTO message_add_on_receipt_device (message_add_on_row_id, receipt_device_jid_row_id, receipt_device_timestamp)
+			 VALUES (?, ?, ?)`,
+		).run(r1, upsert_jid(other, DAVE), 800);
+	}
+	other.close();
+
+	const out = await run_merge(paths);
+	const db = new Database(out, { readonly: true });
+	expect(db.prepare(`SELECT count(*) n FROM message_add_on`).get()).toEqual({ n: 1 });
+	const receipts = db.prepare(
+		`SELECT j.raw_string, r.read_timestamp FROM receipt_user r
+		 JOIN jid j ON j._id = r.receipt_user_jid_row_id
+		 JOIN message m ON m._id = r.message_row_id WHERE m.key_id = 'S1' ORDER BY j.raw_string`,
+	).all();
+	// BOB's receipt came over; CAROL's kept the base's timestamp.
+	expect(receipts).toEqual([
+		{ raw_string: BOB,   read_timestamp: 700 },
+		{ raw_string: CAROL, read_timestamp: 500 },
+	]);
+	const addon_receipts = db.prepare(
+		`SELECT j.raw_string FROM message_add_on_receipt_device r
+		 JOIN jid j ON j._id = r.receipt_device_jid_row_id
+		 JOIN message_add_on a ON a._id = r.message_add_on_row_id WHERE a.key_id = 'R1' ORDER BY j.raw_string`,
+	).all();
+	expect(addon_receipts).toEqual([{ raw_string: CAROL }, { raw_string: DAVE }]);
 	db.close();
 });
 

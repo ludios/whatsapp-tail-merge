@@ -59,10 +59,14 @@ State and legacy tables where the base's version should win are skipped and
 reported when the other side has rows there: `receipts`, `message_thumbnails`,
 `messages_quotes`, `group_participants(_history)`, `frequent(s)`,
 `media_refs`, `status(_list)`, `user_device(_info)`, `props`,
-`backup_changes`, and all `*fts*` tables. Receipts/read-state changes to
-*shared* messages on the other device also do not merge — only rows anchored
-to newly copied messages travel. `// XXX` comments in `src/merge.ts` mark
-every judgement call.
+`backup_changes`, and all `*fts*` tables. Per-recipient delivery/read
+receipts (`receipt_user`, `receipt_device`, add-on receipts) are an
+exception: rows the other device has for *shared* messages are copied when
+the base lacks that (message, recipient) pair, keyed by WhatsApp's own
+UNIQUE indexes; where both devices recorded the same receipt, the base's row
+wins. The device's own read-state (`chat.last_read_*`, legacy `receipts`)
+keeps the base's values. `// XXX` comments in `src/merge.ts` mark every
+judgement call.
 
 ## Around this tool
 
