@@ -396,6 +396,26 @@ test("satellite-anchored chains follow: annotation vertices, comments on shared 
 	db.close();
 });
 
+test("a shared message stored with sender 0 on one side and NULL on the other does not duplicate", async () => {
+	const t = 9_000_000;
+	const shared = [
+		{ chat_jid: ALICE, key_id: "S1", from_me: 1, timestamp: t + 1 },
+		{ chat_jid: ALICE, key_id: "S2", from_me: 0, timestamp: t + 2 },
+	];
+	const paths = build_diverged(shared, [], []);
+	// The helper writes sender_jid_row_id = 0; different app builds encode
+	// "no sender" as NULL instead. Same logical message either way.
+	const other = new Database(paths.other);
+	other.prepare(`UPDATE message SET sender_jid_row_id = NULL WHERE key_id = 'S1'`).run();
+	other.close();
+
+	const out = await run_merge(paths);
+	const db = new Database(out, { readonly: true });
+	expect(db.prepare(`SELECT count(*) n FROM message WHERE key_id = 'S1'`).get()).toEqual({ n: 1 });
+	expect(db.prepare(`SELECT count(*) n FROM message`).get()).toEqual({ n: 2 });
+	db.close();
+});
+
 test("merge is idempotent when the other db has nothing new", async () => {
 	const t = 3_000_000;
 	const shared = [

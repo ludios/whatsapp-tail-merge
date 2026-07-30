@@ -638,8 +638,12 @@ export class Merger {
 
 	/**
 	 * message and message_add_on share their dedup key: the app's own UNIQUE
-	 * index (chat_row_id, from_me, key_id, sender_jid_row_id). sort_id is set
-	 * to the new _id at insert (WAMerge.py does the same); interleaving is
+	 * index (chat_row_id, from_me, key_id, sender_jid_row_id). NULL and 0
+	 * both mean "no specific sender" and are matched as equal — the two
+	 * databases were written independently and may encode it differently,
+	 * and a missed match here would duplicate a shared message; genuine
+	 * NULL/0 twin rows trip the ambiguity guard instead. sort_id is set to
+	 * the new _id at insert (WAMerge.py does the same); interleaving is
 	 * handled afterwards by renumber_sort_ids_if_needed.
 	 * @param table "message" or "message_add_on".
 	 */
@@ -655,7 +659,7 @@ export class Merger {
 		const sender_expr = this.remap_expr("sender_jid_row_id").expr;
 		const match =
 			`d.chat_row_id = ${chat_expr} AND d.from_me = x.from_me ` +
-			`AND d.key_id = x.key_id AND d.sender_jid_row_id IS ${sender_expr}`;
+			`AND d.key_id = x.key_id AND coalesce(d.sender_jid_row_id, 0) = coalesce(${sender_expr}, 0)`;
 		this.assert_unambiguous_match(table, match, ["chat_row_id", "from_me", "key_id", "sender_jid_row_id"]);
 		this.db.exec(
 			`INSERT INTO ${map} (old_id, new_id, inserted) ` +
@@ -1071,7 +1075,8 @@ export class Merger {
 	/** Post-merge invariant checks; throws MergeError on any violation. */
 	audit(): void {
 		const dup = this.scalar<number>(
-			`SELECT count(*) FROM (SELECT 1 FROM main.message GROUP BY chat_row_id, from_me, key_id, sender_jid_row_id HAVING count(*) > 1)`,
+			`SELECT count(*) FROM (SELECT 1 FROM main.message ` +
+			`GROUP BY chat_row_id, from_me, key_id, coalesce(sender_jid_row_id, 0) HAVING count(*) > 1)`,
 		);
 		A.eq(dup, 0, "duplicate message keys after merge");
 		for (const [table, r] of this.report.tables) {
