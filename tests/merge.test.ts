@@ -27,7 +27,7 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
-	dir = mkdtempSync(join(tmpdir(), "wa-tail-merge-"));
+	dir = mkdtempSync(join(tmpdir(), "whatsapp-tail-merge-"));
 });
 
 afterEach(() => {

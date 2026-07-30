@@ -1,4 +1,4 @@
-# wa-tail-merge
+# whatsapp-tail-merge
 
 Merges the recently-diverged tails of two decrypted WhatsApp-for-Android
 `msgstore.db` files that share most of their history (post-2021 schema, the

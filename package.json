@@ -1,11 +1,11 @@
 {
-	"name": "wa-tail-merge",
+	"name": "whatsapp-tail-merge",
 	"version": "0.1.0",
 	"private": true,
 	"type": "module",
 	"description": "Merge the recently-diverged tails of two WhatsApp Android msgstore.db databases",
 	"bin": {
-		"wa-tail-merge": "dist/main.js"
+		"whatsapp-tail-merge": "dist/main.js"
 	},
 	"scripts": {
 		"lint": "oxlint src tests",

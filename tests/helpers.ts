@@ -36,7 +36,7 @@ export interface TestMessage {
  */
 export function create_schema_db(path: string): Database.Database {
 	if (schema_template === undefined) {
-		schema_template = join(tmpdir(), `wa-tail-merge-schema-${process.pid}.db`);
+		schema_template = join(tmpdir(), `whatsapp-tail-merge-schema-${process.pid}.db`);
 		const t = new Database(schema_template);
 		t.exec(schema_sql);
 		t.close();

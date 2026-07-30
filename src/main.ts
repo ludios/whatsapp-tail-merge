@@ -11,7 +11,7 @@ import { MergeError, Merger } from "./merge.ts";
 
 const log = getLogger(["wa_tail_merge"]);
 
-const USAGE = `wa-tail-merge --base BASE.db --other OTHER.db --out MERGED.db [options]
+const USAGE = `whatsapp-tail-merge --base BASE.db --other OTHER.db --out MERGED.db [options]
 
 Merges the recently-diverged tails of two decrypted WhatsApp-for-Android
 msgstore.db files (post-2021 schema). BASE should be the database you trust
