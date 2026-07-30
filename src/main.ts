@@ -46,7 +46,7 @@ function parse_cli(argv: string[]): {
 			"help":                { type: "boolean", default: false },
 		},
 	});
-	if (values.help === true) {
+	if (values.help) {
 		console.error(USAGE);
 		exit(0);
 	}
@@ -69,9 +69,9 @@ function parse_cli(argv: string[]): {
 	}
 	return {
 		base, other, out,
-		force_sort_renumber: values["force-sort-renumber"] === true,
-		vacuum:              values["no-vacuum"] !== true,
-		verbose:             values.verbose === true,
+		force_sort_renumber: values["force-sort-renumber"],
+		vacuum:              !values["no-vacuum"],
+		verbose:             values.verbose,
 	};
 }
 
@@ -112,9 +112,9 @@ async function main(): Promise<void> {
 			log.info("  {table}: +{inserted}", { table, inserted: r.inserted });
 		}
 		if (report.skipped_nonempty_tables.length > 0) {
-			log.warn("not merged (state/legacy tables with rows in --other): {tables}", {
+			log.warn("not merged (state/legacy tables with rows in --other): {tables}", () => ({
 				tables: report.skipped_nonempty_tables.join(", "),
-			});
+			}));
 		}
 		log.info("wrote {out}", { out: cli.out });
 	} catch (error) {

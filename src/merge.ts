@@ -219,6 +219,7 @@ export class Merger {
 	 * @param sql Single-value query.
 	 * @returns The first column of the first row.
 	 */
+	// oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- return-only <T> keeps call sites free of `as` casts
 	private scalar<T>(sql: string): T {
 		const row = this.db.prepare(sql).raw().get() as unknown[];
 		return row[0] as T;
@@ -362,11 +363,11 @@ export class Merger {
 			if (check !== "ok") {
 				throw new MergeError(`${schema} database failed integrity_check: ${check}`);
 			}
-			log.info("{schema}: integrity ok, {messages} messages, latest timestamp {ts}", {
+			log.info("{schema}: integrity ok, {messages} messages, latest timestamp {ts}", () => ({
 				schema,
 				messages: this.scalar<number>(`SELECT count(*) FROM ${schema}.message`),
 				ts: this.scalar<number | null>(`SELECT max(timestamp) FROM ${schema}.message`),
-			});
+			}));
 		}
 	}
 

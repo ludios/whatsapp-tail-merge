@@ -20,6 +20,7 @@ const CAROL = "333@s.whatsapp.net";
 let dir: string;
 
 beforeAll(() => {
+	// oxlint-disable-next-line @logtape/require-meta-sink -- tests deliberately silence all logging, including logtape's own
 	configureSync({ sinks: {}, loggers: [
 		{ category: ["wa_tail_merge"],   sinks: [] },
 		{ category: ["logtape", "meta"], sinks: [], lowestLevel: "error" },
@@ -199,7 +200,7 @@ test("property: merged store is the union, displayed in timestamp order", async 
 			.chain((n) => {
 				return tuple(...Array.from({ length: n }, (_, i) => arb_msg(prefix, i, ts_min, ts_max)));
 			})
-			.map((tail) => [...tail].sort((a, b) => a.timestamp - b.timestamp));
+			.map((tail) => tail.toSorted((a, b) => a.timestamp - b.timestamp));
 	};
 	await fc_assert(
 		asyncProperty(

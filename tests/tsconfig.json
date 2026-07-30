@@ -1,0 +1,15 @@
+{
+	// Model-output: Claude Fable 5
+	//
+	// Type-aware lint (oxlint-tsgolint) resolves the nearest tsconfig per file;
+	// without this, tests/ fell back to a default project that lacked the
+	// esnext lib and the strictness flags of the root config. `pnpm check` and
+	// `pnpm build` still use only the root tsconfig, which emits from src.
+	"extends": "../tsconfig.json",
+	"include": ["."],
+	"compilerOptions": {
+		"rootDir": "..",
+		"noEmit": true,
+		"declaration": false
+	}
+}
