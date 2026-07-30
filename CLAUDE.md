@@ -1,3 +1,18 @@
+# Environment
+
+Welcome. You're on a NixOS 26.05 machine where many things are already installed, including:
+
+ripgrep, ripgrep-all, node, deno, pnpm, jq, python3, uv, sqlite3, psql, ephemeralpg (bin: pg_tmp), google-chrome, curl-impersonate, gcc, go, rustc, cargo, patchelf, zip, unzip, zstd.
+
+Before starting or resuming work, check what `hostname` outputs.
+
+- If "clank", you're unable to hit the production databases or make real trades; run whatever commands you need.
+- If anything else, stop and ask the user to add their hostname to this file.
+
+# Avoid consuming tokens in excess
+
+When verifying how something works, use e.g. `rg -B2 -A10` until you need the whole file.
+
 # Working with Node projects
 
 Please use pnpm, not npm/npx to do things.
