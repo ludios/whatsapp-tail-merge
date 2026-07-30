@@ -1,6 +1,6 @@
 // Model-output: Claude Fable 5
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeAll, beforeEach, expect, test } from "vitest";
@@ -533,6 +533,33 @@ test("shared messages that diverged in place are counted; the base's content is 
 	const db = new Database(out, { readonly: true });
 	expect(db.prepare(`SELECT text_data FROM message WHERE key_id = 'S1'`).get()).toEqual({ text_data: "original" });
 	db.close();
+});
+
+test("a failed merge removes its output; inputs stay byte-identical; existing outputs are refused untouched", async () => {
+	const t = 13_000_000;
+	const shared = [{ chat_jid: ALICE, key_id: "S1", from_me: 1, timestamp: t + 1 }];
+	const paths = build_diverged(shared, [], []);
+	// Not a msgstore at all: the sanity checks reject it after the copies.
+	const bogus = join(dir, "bogus.db");
+	{
+		const db = new Database(bogus);
+		db.exec("CREATE TABLE junk (x)");
+		db.close();
+	}
+	const base_bytes = readFileSync(paths.base);
+	const bogus_bytes = readFileSync(bogus);
+	const out = join(dir, "merged.db");
+	const failing = new Merger({ base_path: paths.base, other_path: bogus, out_path: out, vacuum: false });
+	await expect(failing.run()).rejects.toThrow(/lacks message/);
+	expect(existsSync(out)).toBe(false);
+	expect(existsSync(`${out}.other-snapshot.tmp`)).toBe(false);
+	expect(readFileSync(paths.base).equals(base_bytes)).toBe(true);
+	expect(readFileSync(bogus).equals(bogus_bytes)).toBe(true);
+	// A pre-existing output is refused and left exactly as it was.
+	writeFileSync(out, "precious");
+	const refusing = new Merger({ base_path: paths.base, other_path: paths.other, out_path: out, vacuum: false });
+	await expect(refusing.run()).rejects.toThrow(/already exists/);
+	expect(readFileSync(out, "utf8")).toBe("precious");
 });
 
 test("merge is idempotent when the other db has nothing new", async () => {

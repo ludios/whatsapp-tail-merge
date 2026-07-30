@@ -12,6 +12,7 @@
 // - SenCodeMaker's SQL scripts: pure INSERT..SELECT bulk copies.
 // - EkriirkE's WAMerge.py: tail-merge by message key instead of full rebuild.
 
+import { existsSync, rmSync } from "node:fs";
 import Database from "better-sqlite3";
 import { A } from "ayy";
 import { getLogger } from "@logtape/logtape";
@@ -215,6 +216,10 @@ function ref_parent_of(column: string): string | undefined {
 export class Merger {
 	private readonly opts: MergeOptions;
 	private db!: Database.Database;
+	/** Whether this run created the output file (and so may delete it). */
+	private owns_out = false;
+	/** Path of the temporary snapshot of the other database, while it exists. */
+	private snapshot_path: string | undefined;
 	/** Parents for which temp."map_<parent>" (old_id, new_id, inserted) exists. */
 	private readonly maps = new Set<string>();
 	/** Owner ref per planned satellite, filled by plan_satellites. */
@@ -430,8 +435,18 @@ export class Merger {
 	// setup
 	// ------------------------------------------------------------------
 
-	/** Copies base → out (via the online backup API) and attaches the other db. */
+	/**
+	 * Copies base → out and other → a sibling snapshot, both via the online
+	 * backup API through read-only connections: the inputs are never opened
+	 * writable, so SQLite cannot leave -wal/-shm sidecars on them or
+	 * checkpoint into them. The snapshot (removed when the run ends) is what
+	 * gets attached as `src`.
+	 */
 	async open_and_attach(): Promise<void> {
+		if (existsSync(this.opts.out_path)) {
+			throw new MergeError(`output already exists, refusing to overwrite: ${this.opts.out_path}`);
+		}
+		this.owns_out = true;
 		const base = new Database(this.opts.base_path, { readonly: true, fileMustExist: true });
 		try {
 			log.info("copying base {base} to {out}", { base: this.opts.base_path, out: this.opts.out_path });
@@ -439,10 +454,41 @@ export class Merger {
 		} finally {
 			base.close();
 		}
+		this.snapshot_path = `${this.opts.out_path}.other-snapshot.tmp`;
+		rmSync(this.snapshot_path, { force: true });
+		const other = new Database(this.opts.other_path, { readonly: true, fileMustExist: true });
+		try {
+			log.info("snapshotting other {other} to {snapshot}", { other: this.opts.other_path, snapshot: this.snapshot_path });
+			await other.backup(this.snapshot_path);
+		} finally {
+			other.close();
+		}
 		this.db = new Database(this.opts.out_path, { fileMustExist: true });
 		this.db.pragma("foreign_keys = OFF");
 		this.db.pragma("journal_mode = TRUNCATE");
-		this.db.exec(`ATTACH DATABASE ${quote_path(this.opts.other_path)} AS src`);
+		this.db.exec(`ATTACH DATABASE ${quote_path(this.snapshot_path)} AS src`);
+	}
+
+	/** Removes the other-db snapshot, if one exists. */
+	private remove_snapshot(): void {
+		if (this.snapshot_path !== undefined) {
+			rmSync(this.snapshot_path, { force: true });
+			this.snapshot_path = undefined;
+		}
+	}
+
+	/**
+	 * Removes the output database and its SQLite sidecars — but only when
+	 * this run created the output. A failed merge must not leave behind a
+	 * file that looks like a finished merge.
+	 */
+	private remove_outputs(): void {
+		if (!this.owns_out) {
+			return;
+		}
+		for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+			rmSync(`${this.opts.out_path}${suffix}`, { force: true });
+		}
 	}
 
 	/** Verifies both files look like healthy post-2021 message stores. */
@@ -1183,45 +1229,65 @@ export class Merger {
 
 	/**
 	 * Runs the whole pipeline inside one transaction on the output copy; the
-	 * base and other databases are never written to.
+	 * base and other databases are never written to. Any failure removes the
+	 * output file — a half-made copy must not sit around looking like a
+	 * finished merge — and the other-db snapshot is removed either way.
 	 * @returns Counts of what was merged and what was skipped.
 	 */
 	async run(): Promise<MergeReport> {
-		await this.open_and_attach();
 		try {
+			await this.open_and_attach();
 			this.sanity_checks();
 			this.db.exec("BEGIN IMMEDIATE");
-			this.drop_triggers();
-			this.merge_jid();
-			this.merge_chat();
-			this.merge_group_participant_user();
-			this.merge_jid_map();
-			this.merge_call_link();
-			this.merge_bcall_session();
-			this.merge_labels();
-			this.merge_call_log();
-			this.merge_message_like("message");
-			this.count_matched_message_diffs();
-			this.merge_message_like("message_add_on");
-			for (const table of this.plan_satellites()) {
-				this.copy_satellite(table);
+			try {
+				this.drop_triggers();
+				this.merge_jid();
+				this.merge_chat();
+				this.merge_group_participant_user();
+				this.merge_jid_map();
+				this.merge_call_link();
+				this.merge_bcall_session();
+				this.merge_labels();
+				this.merge_call_log();
+				this.merge_message_like("message");
+				this.count_matched_message_diffs();
+				this.merge_message_like("message_add_on");
+				for (const table of this.plan_satellites()) {
+					this.copy_satellite(table);
+				}
+				this.renumber_sort_ids_if_needed();
+				this.fix_chats();
+				this.fix_props_and_backup_changes();
+				this.restore_triggers();
+				this.audit();
+				this.db.exec("COMMIT");
+			} catch (error) {
+				this.db.exec("ROLLBACK");
+				throw error;
 			}
-			this.renumber_sort_ids_if_needed();
-			this.fix_chats();
-			this.fix_props_and_backup_changes();
-			this.restore_triggers();
-			this.audit();
-			this.db.exec("COMMIT");
+			if (this.opts.vacuum !== false) {
+				log.info("vacuuming output");
+				this.db.exec("DETACH DATABASE src");
+				this.db.exec("VACUUM");
+			}
+			// Back to DELETE mode so closing leaves no empty -journal file
+			// beside the output (TRUNCATE keeps one around).
+			this.db.pragma("journal_mode = DELETE");
+			this.db.close();
 		} catch (error) {
-			this.db.exec("ROLLBACK");
+			const db = this.db as Database.Database | undefined;
+			if (db !== undefined && db.open) {
+				try {
+					db.close();
+				} catch {
+					// Keep the primary error.
+				}
+			}
+			this.remove_snapshot();
+			this.remove_outputs();
 			throw error;
 		}
-		if (this.opts.vacuum !== false) {
-			log.info("vacuuming output");
-			this.db.exec("DETACH DATABASE src");
-			this.db.exec("VACUUM");
-		}
-		this.db.close();
+		this.remove_snapshot();
 		return this.report;
 	}
 }

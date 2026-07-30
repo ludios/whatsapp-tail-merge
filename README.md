@@ -5,9 +5,11 @@ Merges the recently-diverged tails of two decrypted WhatsApp-for-Android
 one with `message`/`chat`/`jid` tables). Typical cause: a backup was restored
 on a second phone and both kept receiving messages for a while.
 
-The base database is copied to the output (inputs are never written to), the
-other database is attached, and everything the other has that the base lacks
-is inserted with all row-id references remapped: contacts (`jid`), chats,
+The base database is copied to the output and the other database to a
+temporary sibling snapshot — both through read-only connections, so the
+inputs are never written to, not even SQLite sidecar files. Everything the
+other has that the base lacks is then inserted with all row-id references
+remapped: contacts (`jid`), chats,
 group membership, `lid`↔jid pairs, calls, messages, add-ons
 (reactions/polls/pins), and every satellite table hanging off those (media,
 quotes, vcards, receipts, locations, system-message details, …).
@@ -26,7 +28,11 @@ symmetrically either way. `--help` lists the remaining flags
 
 ## How it works
 
-1. Copy base → out via SQLite's online backup API; `ATTACH` the other file.
+1. Copy base → out and other → a temporary snapshot next to it, via
+   SQLite's online backup API over read-only connections; `ATTACH` the
+   snapshot. (Plan disk space for the output plus that snapshot; the
+   snapshot is removed when the run ends, and a failed run also removes
+   its partial output.)
 2. Sanity checks: post-2021 schema markers and `integrity_check` on both.
 3. Drop the output's triggers for the duration (restored at the end), as
    WhatsApp-Db-Merger does; the FTS/cascade triggers must not fire mid-merge.
