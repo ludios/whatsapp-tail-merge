@@ -36,10 +36,14 @@ symmetrically either way. `--help` lists the remaining flags
    `call_log (jid_row_id, from_me, call_id, transaction_id)`,
    `call_link(token)`, `bcall_session(session_id)`, and `labels(label_name)`.
 5. Satellite tables are discovered by column-name conventions
-   (`*_message_row_id`, `*jid_row_id`, `*chat_row_id`, `vcard_row_id`, …),
-   topologically sorted, and rows belonging to newly inserted anchors are
-   copied with refs remapped. Unknown positive refs become NULL with a
-   logged count, never silently wrong ids.
+   (`*_message_row_id`, `*jid_row_id`, `*chat_row_id`, `vcard_row_id`, …)
+   and anchored on the ref that owns the row (message-ish parents before
+   satellite parents before chat, jid last; an exact `<parent>_row_id` name
+   beats prefixed variants like `parent_message_row_id`). Chains through
+   other satellites (annotations → vertices, compositions → mentions) are
+   followed, topologically sorted, and rows belonging to newly inserted
+   anchors are copied with refs remapped. Unknown positive refs become NULL
+   with a logged count, never silently wrong ids.
 6. Post-fixes: `message.sort_id` is renumbered by `(timestamp, _id)` when
    the tails interleave (that column exists precisely so display order can
    diverge from insertion order); chat preview columns, `sort_timestamp`,

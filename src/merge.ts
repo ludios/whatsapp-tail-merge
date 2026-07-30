@@ -90,11 +90,16 @@ const REF_RULES: readonly { pattern: RegExp; parent: string }[] = [
 ];
 
 /**
- * Only satellites hanging (directly or transitively) off these parents are
- * copied; the rest of the ~240 tables is device/UI state where the base
- * database's version should simply win.
+ * Anchor (ownership) overrides where the name conventions alone would
+ * mislead.
  */
-const ANCHOR_PARENTS = new Set(["message", "message_add_on", "call_log"]);
+const ANCHOR_OVERRIDES: ReadonlyMap<string, string> = new Map([
+	// One row per (child, parent) association; the row exists because the
+	// child message exists.
+	["message_association", "child_message_row_id"],
+	// A draft belongs to its chat; its quoted_message_row_id is incidental.
+	["composition",         "chat_row_id"],
+]);
 
 /**
  * Tables never copied from the other database.
@@ -190,6 +195,8 @@ export class Merger {
 	private db!: Database.Database;
 	/** Parents for which temp."map_<parent>" (old_id, new_id, inserted) exists. */
 	private readonly maps = new Set<string>();
+	/** Owner ref per planned satellite, filled by plan_satellites. */
+	private readonly anchors = new Map<string, { column: string; parent: string }>();
 	private readonly report: MergeReport = {
 		tables: new Map(),
 		skipped_nonempty_tables: [],
@@ -698,49 +705,108 @@ export class Merger {
 	}
 
 	/**
-	 * Chooses the column that decides which rows of a satellite belong to the
-	 * merged tail. Preference order mirrors specificity: a table with both a
-	 * message ref and e.g. a vcard ref is anchored on the message.
+	 * Chooses the column that decides which rows of a satellite belong to
+	 * the merged tail: the ref to the row's *owner*. Parent priority runs
+	 * from most to least specific — the message-ish roots, then satellite
+	 * parents (a mention row belongs to its composition, not to the
+	 * mentioned jid), then chat, then the remaining roots, with jid last:
+	 * nearly every table carries some jid ref that is not ownership. Within
+	 * one parent, a column named exactly `<parent>_row_id` beats prefixed
+	 * variants (message_comment lives with its own message_row_id, not with
+	 * parent_message_row_id).
+	 * @param table Table being classified (consults ANCHOR_OVERRIDES).
 	 * @param columns The table's columns.
+	 * @param anchorable Parents that will own an id map by copy time.
+	 * @param roots Subset of anchorable whose maps come from root merges.
 	 * @returns Anchor column and its parent, or undefined if unanchored.
 	 */
-	private anchor_of(columns: string[]): { column: string; parent: string } | undefined {
-		const priority = ["message", "message_add_on", "call_log", ...this.maps];
+	private anchor_of(
+		table: string,
+		columns: string[],
+		anchorable: ReadonlySet<string>,
+		roots: ReadonlySet<string>,
+	): { column: string; parent: string } | undefined {
+		const override = ANCHOR_OVERRIDES.get(table);
+		if (override !== undefined && columns.includes(override)) {
+			const parent = ref_parent_of(override);
+			if (parent !== undefined && anchorable.has(parent)) {
+				return { column: override, parent };
+			}
+		}
+		const first = ["message", "message_add_on", "call_log"];
+		const satellites = [...anchorable].filter((p) => !roots.has(p)).toSorted();
+		const rest = [...roots].filter((p) => !first.includes(p) && p !== "chat" && p !== "jid").toSorted();
+		const priority = [...first, ...satellites, "chat", ...rest, "jid"];
 		for (const parent of priority) {
-			if (!ANCHOR_PARENTS.has(parent) && !this.maps.has(parent)) {
+			if (!anchorable.has(parent)) {
 				continue;
 			}
-			for (const column of columns) {
-				if (ref_parent_of(column) === parent) {
-					return { column, parent };
-				}
+			const refs = columns.filter((c) => ref_parent_of(c) === parent);
+			if (refs.length === 0) {
+				continue;
 			}
+			const exact = refs.find((c) => c === `${parent}_row_id`);
+			return { column: exact ?? refs[0]!, parent };
 		}
 		return undefined;
 	}
 
 	/**
-	 * Satellite tables to copy, topologically ordered so that a table whose
-	 * refs point at another satellite (message_vcard_jid → message_vcard,
-	 * annotation vertices → annotations, …) is processed after its parent.
+	 * Satellite tables to copy: those whose owner ("anchor") will have an id
+	 * map by copy time. Roots always do; a satellite qualifies as a parent
+	 * once it is itself copyable and owns an id column, so copyability is a
+	 * closure (annotation → vertex, composition → media/mention, …).
+	 * Anchors are then chosen against the complete closure, and the result
+	 * is topologically ordered so a table whose refs point at another
+	 * satellite (message_vcard_jid → message_vcard, vertices → annotations)
+	 * is processed after its parent.
 	 * @returns Table names in safe processing order.
 	 */
 	plan_satellites(): string[] {
-		const roots = new Set(this.report.tables.keys());
+		const roots = new Set(this.maps.keys());
+		const merged_roots = new Set(this.report.tables.keys());
 		const shared = this.table_names("main").filter((t) =>
 			this.table_names("src").includes(t) &&
-			!roots.has(t) &&
+			!merged_roots.has(t) &&
 			!SKIP_TABLES.has(t) &&
 			!SKIP_PATTERNS.some((p) => p.test(t)),
 		);
 		const candidates = new Map<string, string[]>();
-		for (const t of shared) {
-			const columns = this.common_columns(t);
-			if (this.anchor_of(columns) !== undefined) {
+		const anchorable = new Set(roots);
+		let grew = true;
+		while (grew) {
+			grew = false;
+			for (const t of shared) {
+				if (candidates.has(t)) {
+					continue;
+				}
+				const columns = this.common_columns(t);
+				if (!columns.some((c) => {
+					const p = ref_parent_of(c);
+					return p !== undefined && anchorable.has(p);
+				})) {
+					continue;
+				}
 				candidates.set(t, columns);
-			} else {
+				const own_id = this.own_id_column(t);
+				if (own_id !== undefined && columns.includes(own_id)) {
+					anchorable.add(t);
+				}
+				grew = true;
+			}
+		}
+		for (const t of shared) {
+			if (!candidates.has(t)) {
 				this.note_skip(t);
 			}
+		}
+		for (const [t, columns] of candidates) {
+			const anchor = this.anchor_of(t, columns, anchorable, roots);
+			A(anchor !== undefined, `candidate ${t} lost its anchor`);
+			this.anchors.set(t, anchor);
+			log.debug("planned satellite {table}: anchored on {column} → {parent}", {
+				table: t, column: anchor.column, parent: anchor.parent,
+			});
 		}
 		// Kahn toposort over "T references candidate U" edges.
 		const order: string[] = [];
@@ -835,28 +901,32 @@ export class Merger {
 	copy_satellite(table: string): void {
 		const t = quote_ident(table);
 		const columns = this.common_columns(table);
-		const anchor = this.anchor_of(columns);
+		const anchor = this.anchors.get(table);
 		A(anchor !== undefined, `satellite ${table} lost its anchor`);
-		const amap = `temp.${quote_ident(`map_${anchor.parent}`)}`;
-		const where = `x.${quote_ident(anchor.column)} IN (SELECT old_id FROM ${amap} WHERE inserted = 1)`;
+		const own_id = this.own_id_column(table);
+		const id_column = own_id !== undefined && columns.includes(own_id) ? own_id : undefined;
+		if (id_column !== undefined) {
+			// Children may anchor on this table, so the (possibly empty) map
+			// must exist even when nothing gets copied.
+			this.ensure_map(table);
+		}
 		const match_key = SATELLITE_MATCH_KEYS.get(table);
 		if (match_key !== undefined) {
 			this.match_satellite(table, match_key);
 		}
+		const amap = `temp.${quote_ident(`map_${anchor.parent}`)}`;
+		const where = `x.${quote_ident(anchor.column)} IN (SELECT old_id FROM ${amap} WHERE inserted = 1)`;
 		const total = this.scalar<number>(`SELECT count(*) FROM src.${t} x WHERE ${where}`);
 		if (total === 0) {
 			return;
 		}
 		this.warn_dangling_refs(table, columns, where);
 
-		const own_id = this.own_id_column(table);
-		const id_column = own_id !== undefined && columns.includes(own_id) ? own_id : undefined;
 		const data_columns = columns.filter((c) => c !== id_column);
 		const exprs = data_columns.map((c) => this.remap_expr(c).expr);
 		let inserted: number;
 		if (id_column !== undefined) {
 			const id = quote_ident(id_column);
-			this.ensure_map(table);
 			const map = `temp.${quote_ident(`map_${table}`)}`;
 			this.db.exec(
 				`CREATE TABLE temp.pending AS ` +

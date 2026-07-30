@@ -324,6 +324,78 @@ test("call links and labels merge as roots; their refs remap instead of copying 
 	db.close();
 });
 
+test("satellite-anchored chains follow: annotation vertices, comments on shared parents, drafts of new chats", async () => {
+	const t = 8_000_000;
+	const shared = [{ chat_jid: ALICE, key_id: "PARENT", from_me: 0, timestamp: t + 1 }];
+	const paths = build_diverged(shared, [], []);
+
+	const add_annotated_media = (db: Database.Database, key_id: string, ts: number, x: number): number => {
+		const m = insert_message(db, { chat_jid: ALICE, key_id, from_me: 1, timestamp: ts });
+		const ann = db.prepare(
+			`INSERT INTO message_media_interactive_annotation (message_row_id, location_latitude, location_longitude, sort_order)
+			 VALUES (?, 1.5, 2.5, 0)`,
+		).run(m);
+		for (const [i, vx] of [[0, x], [1, x + 1]] as const) {
+			db.prepare(
+				`INSERT INTO message_media_interactive_annotation_vertex (message_media_interactive_annotation_row_id, x, y, sort_order)
+				 VALUES (?, ?, 9, ?)`,
+			).run(Number(ann.lastInsertRowid), vx, i);
+		}
+		return m;
+	};
+
+	// Base gets its own annotated message so annotation/vertex ids collide.
+	const base = new Database(paths.base);
+	add_annotated_media(base, "A1", t + 10, 100);
+	base.close();
+
+	const other = new Database(paths.other);
+	add_annotated_media(other, "B1", t + 20, 200);
+	// A comment message on the *shared* parent; message_comment's first
+	// declared column is parent_message_row_id, which must not be its anchor.
+	const comment = insert_message(other, { chat_jid: ALICE, key_id: "CMT", from_me: 0, timestamp: t + 30 });
+	const parent = (other.prepare(`SELECT _id FROM message WHERE key_id = 'PARENT'`).get() as { _id: number })._id;
+	other.prepare(`INSERT INTO message_comment (parent_message_row_id, message_row_id) VALUES (?, ?)`).run(parent, comment);
+	// A brand-new chat with an unsent draft: composition + media + mention.
+	const dave_chat = upsert_chat(other, "444@s.whatsapp.net");
+	const draft = other.prepare(
+		`INSERT INTO composition (chat_row_id, timestamp, message_type, composition_type, text) VALUES (?, ?, 0, 0, 'draft text')`,
+	).run(dave_chat, t + 40);
+	other.prepare(`INSERT INTO composition_media (composition_row_id, media_uri) VALUES (?, 'file:///draft.jpg')`)
+		.run(Number(draft.lastInsertRowid));
+	other.prepare(`INSERT INTO composition_mention (composition_row_id, jid_row_id) VALUES (?, ?)`)
+		.run(Number(draft.lastInsertRowid), upsert_jid(other, CAROL));
+	other.close();
+
+	const out = await run_merge(paths);
+	const db = new Database(out, { readonly: true });
+	// Vertices of the other side's annotation followed with remapped parent ids.
+	const vertices = db.prepare(
+		`SELECT v.x FROM message_media_interactive_annotation_vertex v
+		 JOIN message_media_interactive_annotation a ON a._id = v.message_media_interactive_annotation_row_id
+		 JOIN message m ON m._id = a.message_row_id WHERE m.key_id = 'B1' ORDER BY v.sort_order`,
+	).all();
+	expect(vertices).toEqual([{ x: 200 }, { x: 201 }]);
+	// The comment link survived and points at the base's copy of the parent.
+	const cmt = db.prepare(
+		`SELECT pm.key_id AS parent, cm.key_id AS comment FROM message_comment c
+		 JOIN message pm ON pm._id = c.parent_message_row_id
+		 JOIN message cm ON cm._id = c.message_row_id`,
+	).get();
+	expect(cmt).toEqual({ parent: "PARENT", comment: "CMT" });
+	// The new chat's draft chain came over with remapped refs.
+	const draft_row = db.prepare(
+		`SELECT co.text, cm.media_uri, j.raw_string FROM composition co
+		 JOIN chat c ON c._id = co.chat_row_id JOIN jid cj ON cj._id = c.jid_row_id
+		 JOIN composition_media cm ON cm.composition_row_id = co._id
+		 JOIN composition_mention cme ON cme.composition_row_id = co._id
+		 JOIN jid j ON j._id = cme.jid_row_id
+		 WHERE cj.raw_string = '444@s.whatsapp.net'`,
+	).get();
+	expect(draft_row).toEqual({ text: "draft text", media_uri: "file:///draft.jpg", raw_string: CAROL });
+	db.close();
+});
+
 test("merge is idempotent when the other db has nothing new", async () => {
 	const t = 3_000_000;
 	const shared = [
