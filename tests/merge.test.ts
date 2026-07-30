@@ -192,6 +192,29 @@ test("reactions with device receipts on both sides: non-_id primary keys get fre
 	db.close();
 });
 
+test("ambiguous identity match fails closed with a clear error", async () => {
+	const t = 5_000_000;
+	const shared = [{ chat_jid: ALICE, key_id: "S1", from_me: 0, timestamp: t + 1 }];
+	const paths = build_diverged(shared, [], []);
+	// Two NULL-sender rows sharing a message key are permitted by WhatsApp's
+	// unique index (NULLs never collide there); a source row would then match
+	// both, and no id map can be right. The merge must refuse, not guess.
+	for (const path of [paths.base, paths.other]) {
+		const db = new Database(path);
+		const chat_id = upsert_chat(db, ALICE);
+		const dup = db.prepare(
+			`INSERT INTO message (chat_row_id, from_me, key_id, sender_jid_row_id, timestamp, message_type, sort_id)
+			 VALUES (?, 0, 'DUP', NULL, ?, 0, 0)`,
+		);
+		dup.run(chat_id, t + 10);
+		if (path === paths.base) {
+			dup.run(chat_id, t + 11);
+		}
+		db.close();
+	}
+	await expect(run_merge(paths)).rejects.toThrow(/match multiple/);
+});
+
 test("merge is idempotent when the other db has nothing new", async () => {
 	const t = 3_000_000;
 	const shared = [

@@ -441,6 +441,31 @@ export class Merger {
 	// ------------------------------------------------------------------
 
 	/**
+	 * Fails with a clear error when the identity join would tie any source
+	 * row to several base rows, or several source rows to one base row;
+	 * either way an id map would silently glue unrelated rows together.
+	 * Reachable in practice because UNIQUE indexes do not deduplicate NULLs
+	 * (e.g. two NULL-sender messages sharing a key, or unnamed labels).
+	 * @param table Root table being matched.
+	 * @param match SQL join condition over aliases x (src) and d (main).
+	 * @param match_on Column names forming the identity, for the error text.
+	 */
+	private assert_unambiguous_match(table: string, match: string, match_on: string[]): void {
+		const t = quote_ident(table);
+		for (const [side, key] of [["source", "x._id"], ["base", "d._id"]] as const) {
+			const n = this.scalar<number>(
+				`SELECT count(*) FROM (SELECT ${key} FROM src.${t} x JOIN main.${t} d ON ${match} ` +
+				`GROUP BY ${key} HAVING count(*) > 1)`,
+			);
+			if (n > 0) {
+				throw new MergeError(
+					`${table}: ${n} ${side} rows match multiple rows on (${match_on.join(", ")}); refusing to guess which is which`,
+				);
+			}
+		}
+	}
+
+	/**
 	 * Generic root merge: match src rows to existing output rows via
 	 * `match_on` expressions, insert the rest with refs remapped, and record a
 	 * complete id map either way.
@@ -457,6 +482,7 @@ export class Merger {
 		const match = match_on
 			.map((c) => `d.${quote_ident(c)} IS ${this.remap_expr(c).expr}`)
 			.join(" AND ");
+		this.assert_unambiguous_match(table, match, match_on);
 		this.db.exec(
 			`INSERT INTO ${map} (old_id, new_id, inserted) ` +
 			`SELECT x._id, d._id, 0 FROM src.${t} x JOIN main.${t} d ON ${match}`,
@@ -488,6 +514,8 @@ export class Merger {
 		this.db.exec(`INSERT INTO ${map} SELECT old_id, new_id, 1 FROM temp.pending`);
 		this.db.exec(`DROP TABLE temp.pending`);
 
+		const total = this.scalar<number>(`SELECT count(*) FROM src.${t}`);
+		A.eq(matched + inserted, total, `${table}: matched ${matched} + inserted ${inserted} != ${total} source rows`);
 		this.report.tables.set(table, { inserted, matched });
 		log.info("root {table}: matched {matched}, inserted {inserted}", { table, matched, inserted });
 	}
@@ -561,11 +589,13 @@ export class Merger {
 		const map = `temp.${quote_ident(`map_${table}`)}`;
 		const chat_expr = this.remap_expr("chat_row_id").expr;
 		const sender_expr = this.remap_expr("sender_jid_row_id").expr;
+		const match =
+			`d.chat_row_id = ${chat_expr} AND d.from_me = x.from_me ` +
+			`AND d.key_id = x.key_id AND d.sender_jid_row_id IS ${sender_expr}`;
+		this.assert_unambiguous_match(table, match, ["chat_row_id", "from_me", "key_id", "sender_jid_row_id"]);
 		this.db.exec(
 			`INSERT INTO ${map} (old_id, new_id, inserted) ` +
-			`SELECT x._id, d._id, 0 FROM src.${t} x JOIN main.${t} d ` +
-			`ON d.chat_row_id = ${chat_expr} AND d.from_me = x.from_me ` +
-			`AND d.key_id = x.key_id AND d.sender_jid_row_id IS ${sender_expr}`,
+			`SELECT x._id, d._id, 0 FROM src.${t} x JOIN main.${t} d ON ${match}`,
 		);
 		const matched = this.scalar<number>(`SELECT count(*) FROM ${map}`);
 
@@ -592,6 +622,8 @@ export class Merger {
 		this.db.exec(`INSERT INTO ${map} SELECT old_id, new_id, 1 FROM temp.pending`);
 		this.db.exec(`DROP TABLE temp.pending`);
 
+		const total = this.scalar<number>(`SELECT count(*) FROM src.${t}`);
+		A.eq(matched + inserted, total, `${table}: matched ${matched} + inserted ${inserted} != ${total} source rows`);
 		this.report.tables.set(table, { inserted, matched });
 		log.info("root {table}: matched {matched}, inserted {inserted}", { table, matched, inserted });
 	}
