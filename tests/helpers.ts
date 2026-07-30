@@ -106,6 +106,35 @@ export function insert_message(db: Database.Database, m: TestMessage): number {
 }
 
 /**
+ * Inserts a reaction (message_add_on) on an existing message, with one
+ * per-device delivery receipt row, the way WhatsApp records an incoming
+ * reaction.
+ * @param db Open fixture database.
+ * @param parent_key_id key_id of the message being reacted to.
+ * @param key_id Stanza key of the reaction itself.
+ * @param sender_raw Raw jid of the reacting sender (created if missing).
+ * @returns message_add_on._id.
+ */
+export function insert_reaction(db: Database.Database, parent_key_id: string, key_id: string, sender_raw: string): number {
+	const parent = db.prepare(`SELECT _id, chat_row_id, timestamp FROM message WHERE key_id = ?`).get(parent_key_id) as
+		{ _id: number; chat_row_id: number; timestamp: number } | undefined;
+	A(parent !== undefined, `no message with key_id ${parent_key_id}`);
+	const sender = upsert_jid(db, sender_raw);
+	const r = db.prepare(
+		`INSERT INTO message_add_on (chat_row_id, from_me, key_id, sender_jid_row_id, parent_message_row_id, timestamp, message_add_on_type)
+		 VALUES (?, 0, ?, ?, ?, ?, 1)`,
+	).run(parent.chat_row_id, key_id, sender, parent._id, parent.timestamp + 1);
+	const add_on_id = Number(r.lastInsertRowid);
+	db.prepare(`INSERT INTO message_add_on_reaction (message_add_on_row_id, reaction, sender_timestamp) VALUES (?, '👍', ?)`)
+		.run(add_on_id, parent.timestamp + 1);
+	db.prepare(
+		`INSERT INTO message_add_on_receipt_device (message_add_on_row_id, receipt_device_jid_row_id, receipt_device_timestamp)
+		 VALUES (?, ?, ?)`,
+	).run(add_on_id, sender, parent.timestamp + 2);
+	return add_on_id;
+}
+
+/**
  * @param db Open database.
  * @param raw Raw jid string of a chat.
  * @returns key_ids of the chat's messages ordered as WhatsApp would display

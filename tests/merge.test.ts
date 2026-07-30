@@ -9,7 +9,7 @@ import Database from "better-sqlite3";
 import { configureSync } from "@logtape/logtape";
 import { Merger } from "../src/merge.ts";
 import {
-	chat_keys_in_display_order, clone_db, create_schema_db, insert_message, upsert_chat, upsert_jid,
+	chat_keys_in_display_order, clone_db, create_schema_db, insert_message, insert_reaction, upsert_chat, upsert_jid,
 	type TestMessage,
 } from "./helpers.ts";
 
@@ -160,6 +160,35 @@ test("satellites follow their messages with remapped ids", async () => {
 	const s1_merged = (db.prepare(`SELECT _id FROM message WHERE key_id = 'S1'`).get() as { _id: number })._id;
 	const addon = db.prepare(`SELECT parent_message_row_id p FROM message_add_on WHERE key_id = 'R1'`).get() as { p: number };
 	expect(addon.p).toBe(s1_merged);
+	db.close();
+});
+
+test("reactions with device receipts on both sides: non-_id primary keys get fresh ids", async () => {
+	const t = 4_000_000;
+	const shared = [{ chat_jid: ALICE, key_id: "S1", from_me: 1, timestamp: t + 1 }];
+	const paths = build_diverged(shared, [], []);
+	// Each side gains its own message plus a reaction carrying a
+	// message_add_on_receipt_device row. That table's PRIMARY KEY is
+	// receipt_device_id (not _id) and counts from 1 on both sides, so copying
+	// it verbatim would collide.
+	const base = new Database(paths.base);
+	insert_message(base, { chat_jid: ALICE, key_id: "A1", from_me: 0, timestamp: t + 10 });
+	insert_reaction(base, "A1", "RA", BOB);
+	base.close();
+	const other = new Database(paths.other);
+	insert_message(other, { chat_jid: ALICE, key_id: "B1", from_me: 0, timestamp: t + 20 });
+	insert_reaction(other, "B1", "RB", CAROL);
+	other.close();
+
+	const out = await run_merge(paths);
+	const db = new Database(out, { readonly: true });
+	const receipts = db.prepare(
+		`SELECT a.key_id, r.receipt_device_id, j.raw_string FROM message_add_on_receipt_device r
+		 JOIN message_add_on a ON a._id = r.message_add_on_row_id
+		 JOIN jid j ON j._id = r.receipt_device_jid_row_id ORDER BY a.key_id`,
+	).all() as { key_id: string; receipt_device_id: number; raw_string: string }[];
+	expect(receipts.map((r) => [r.key_id, r.raw_string])).toEqual([["RA", BOB], ["RB", CAROL]]);
+	expect(new Set(receipts.map((r) => r.receipt_device_id)).size).toBe(2);
 	db.close();
 });
 

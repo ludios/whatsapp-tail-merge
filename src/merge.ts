@@ -172,6 +172,7 @@ export class Merger {
 	private readonly names_cache   = new Map<string, string[]>();
 	private readonly columns_cache = new Map<string, string[]>();
 	private readonly common_cache  = new Map<string, string[]>();
+	private readonly pk_cache      = new Map<string, { name: string; type: string }[]>();
 
 	constructor(opts: MergeOptions) {
 		this.opts = opts;
@@ -213,6 +214,45 @@ export class Merger {
 			this.columns_cache.set(key, columns);
 		}
 		return columns;
+	}
+
+	/**
+	 * @param schema "main" or "src".
+	 * @param table Table to describe.
+	 * @returns The table's PRIMARY KEY columns (name and declared type) in key order.
+	 */
+	private table_pk_info(schema: string, table: string): { name: string; type: string }[] {
+		const key = `${schema}.${table}`;
+		let pk = this.pk_cache.get(key);
+		if (pk === undefined) {
+			pk = this.db
+				.prepare(`SELECT name, type FROM pragma_table_info(?, ?) WHERE pk > 0 ORDER BY pk`)
+				.all(table, schema) as { name: string; type: string }[];
+			this.pk_cache.set(key, pk);
+		}
+		return pk;
+	}
+
+	/**
+	 * WhatsApp names each table's own auto-allocated key `_id` almost
+	 * everywhere, but not always (message_add_on_receipt_device uses
+	 * receipt_device_id), and some satellites instead reuse a parent ref as
+	 * their PRIMARY KEY (invoice_transactions.message_row_id, newsletter's
+	 * chat_row_id) and so have no id space of their own.
+	 * @param table Table present in both databases.
+	 * @returns The single-column INTEGER PRIMARY KEY that is not a ref into
+	 *          another table's id space, or undefined if there is none.
+	 */
+	private own_id_column(table: string): string | undefined {
+		const pk = this.table_pk_info("main", table);
+		if (pk.length !== 1) {
+			return undefined;
+		}
+		const { name, type } = pk[0]!;
+		if (ref_parent_of(name) !== undefined || !/INT/i.test(type)) {
+			return undefined;
+		}
+		return name;
 	}
 
 	/**
@@ -665,8 +705,10 @@ export class Merger {
 
 	/**
 	 * Copies the satellite rows belonging to newly inserted anchor rows, with
-	 * every recognized ref column remapped. Tables owning an `_id` get their
-	 * own id map so grandchildren can follow.
+	 * every recognized ref column remapped. Tables owning an id column (`_id`
+	 * or another non-ref INTEGER PRIMARY KEY) get fresh ids and an id map so
+	 * grandchildren can follow; copying such a key verbatim would collide with
+	 * the base's own numbering.
 	 * @param table Satellite table (present in both databases).
 	 */
 	copy_satellite(table: string): void {
@@ -682,24 +724,26 @@ export class Merger {
 		}
 		this.warn_dangling_refs(table, columns, where);
 
-		const has_id = columns.includes("_id");
-		const data_columns = columns.filter((c) => c !== "_id");
+		const own_id = this.own_id_column(table);
+		const id_column = own_id !== undefined && columns.includes(own_id) ? own_id : undefined;
+		const data_columns = columns.filter((c) => c !== id_column);
 		const exprs = data_columns.map((c) => this.remap_expr(c).expr);
 		let inserted: number;
-		if (has_id) {
+		if (id_column !== undefined) {
+			const id = quote_ident(id_column);
 			this.ensure_map(table);
 			const map = `temp.${quote_ident(`map_${table}`)}`;
 			this.db.exec(
 				`CREATE TABLE temp.pending AS ` +
-				`SELECT x._id AS old_id, ` +
-				`  (SELECT coalesce(max(_id), 0) FROM main.${t}) + row_number() OVER (ORDER BY x._id) AS new_id ` +
+				`SELECT x.${id} AS old_id, ` +
+				`  (SELECT coalesce(max(${id}), 0) FROM main.${t}) + row_number() OVER (ORDER BY x.${id}) AS new_id ` +
 				`FROM src.${t} x WHERE ${where}`,
 			);
 			inserted = this.db
 				.prepare(
-					`INSERT INTO main.${t} (_id, ${data_columns.map(quote_ident).join(", ")}) ` +
+					`INSERT INTO main.${t} (${id}, ${data_columns.map(quote_ident).join(", ")}) ` +
 					`SELECT p.new_id, ${exprs.join(", ")} ` +
-					`FROM temp.pending p JOIN src.${t} x ON x._id = p.old_id`,
+					`FROM temp.pending p JOIN src.${t} x ON x.${id} = p.old_id`,
 				)
 				.run().changes;
 			this.db.exec(`INSERT INTO ${map} SELECT old_id, new_id, 1 FROM temp.pending`);
