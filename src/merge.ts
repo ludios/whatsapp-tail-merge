@@ -74,6 +74,15 @@ const REF_RULES: readonly { pattern: RegExp; parent: string }[] = [
 	{ pattern: /^(?:.*_)?message_table_id$/,                  parent: "message" },
 	{ pattern: /^message_add_on_row_id$/,                     parent: "message_add_on" },
 	{ pattern: /^call_logs?_row_id$/,                         parent: "call_log" },
+	{ pattern: /^call_link_row_id$/,                          parent: "call_link" },
+	{ pattern: /^bcall_session_row_id$/,                      parent: "bcall_session" },
+	// label_id, not *_row_id: labeled_messages/labeled_jid point at labels._id.
+	// pay_transaction_id is pay_transaction._id (invoice_transactions), unlike
+	// the TEXT payment_transaction_id protocol ids elsewhere.
+	{ pattern: /^label_id$/,                                  parent: "labels" },
+	{ pattern: /^pay_transaction_id$/,                        parent: "pay_transaction" },
+	{ pattern: /^reporting_info_row_id$/,                     parent: "reporting_info" },
+	{ pattern: /^composition_row_id$/,                        parent: "composition" },
 	{ pattern: /^group_participant(?:_user)?_row_id$/,        parent: "group_participant_user" },
 	{ pattern: /^vcard_row_id$/,                              parent: "message_vcard" },
 	{ pattern: /^message_media_interactive_annotation_row_id$/, parent: "message_media_interactive_annotation" },
@@ -126,6 +135,10 @@ const CHAT_MSG_REF = /(?:message_row_id|message_sort_id|reaction_row_id)$/;
  */
 const SATELLITE_MATCH_KEYS: ReadonlyMap<string, readonly string[]> = new Map([
 	["message_poll_option", ["message_row_id", "option_sha256"]],
+	// invoice_transactions.pay_transaction_id may point at a transaction whose
+	// own message both databases share; `id` is the app's UNIQUE global
+	// transaction id (message_payment_transaction_id_index).
+	["pay_transaction",     ["id"]],
 ]);
 
 /**
@@ -584,6 +597,31 @@ export class Merger {
 		log.info("jid_map: inserted {inserted} lid↔jid pairs", { inserted });
 	}
 
+	/** Call links (group-call join tokens); identity is the UNIQUE token. */
+	merge_call_link(): void {
+		if (this.both_have("call_link")) {
+			this.merge_root("call_link", ["token"], "x._id", null);
+		}
+	}
+
+	/** Broadcast-call session store; identity is the UNIQUE session_id. */
+	merge_bcall_session(): void {
+		if (this.both_have("bcall_session")) {
+			this.merge_root("bcall_session", ["session_id"], "x._id", null);
+		}
+	}
+
+	/**
+	 * Business chat labels; identity is the label name. The schema declares
+	 * no UNIQUE index here, so duplicated or NULL names on either side trip
+	 * the ambiguity guard instead of merging wrongly.
+	 */
+	merge_labels(): void {
+		if (this.both_have("labels")) {
+			this.merge_root("labels", ["label_name"], "x._id", null);
+		}
+	}
+
 	/** Call history; identity per the app's call_log_key_index. */
 	merge_call_log(): void {
 		if (this.both_have("call_log")) {
@@ -1008,6 +1046,9 @@ export class Merger {
 			this.merge_chat();
 			this.merge_group_participant_user();
 			this.merge_jid_map();
+			this.merge_call_link();
+			this.merge_bcall_session();
+			this.merge_labels();
 			this.merge_call_log();
 			this.merge_message_like("message");
 			this.merge_message_like("message_add_on");

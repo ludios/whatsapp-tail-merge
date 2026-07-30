@@ -33,7 +33,8 @@ symmetrically either way. `--help` lists the remaining flags
 4. Root tables get full old→new id maps in temp tables. Row identity uses
    WhatsApp's own UNIQUE indexes: `jid(raw_string)`, `chat(jid_row_id)`,
    `message`/`message_add_on (chat_row_id, from_me, key_id, sender_jid_row_id)`,
-   `call_log (jid_row_id, from_me, call_id, transaction_id)`.
+   `call_log (jid_row_id, from_me, call_id, transaction_id)`,
+   `call_link(token)`, `bcall_session(session_id)`, and `labels(label_name)`.
 5. Satellite tables are discovered by column-name conventions
    (`*_message_row_id`, `*jid_row_id`, `*chat_row_id`, `vcard_row_id`, …),
    topologically sorted, and rows belonging to newly inserted anchors are

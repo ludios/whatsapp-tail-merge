@@ -279,6 +279,51 @@ test("poll votes: shared-poll votes hit the base's option rows, new-poll votes g
 	db.close();
 });
 
+test("call links and labels merge as roots; their refs remap instead of copying verbatim", async () => {
+	const t = 7_000_000;
+	const shared = [{ chat_jid: ALICE, key_id: "S1", from_me: 1, timestamp: t + 1 }];
+	const paths = build_diverged(shared, [], []);
+	// Each side creates its own call_link and label, so _ids collide across
+	// the fork; the other side's new call and labeled message reference its
+	// local rows and must resolve to the same token/name after the merge.
+	const base = new Database(paths.base);
+	{
+		const link = base.prepare(`INSERT INTO call_link (token, creator_jid_row_id) VALUES ('tokA', 0)`).run();
+		base.prepare(
+			`INSERT INTO call_log (jid_row_id, from_me, call_id, transaction_id, timestamp, call_link_row_id)
+			 VALUES (?, 1, 'CALL-A', 0, ?, ?)`,
+		).run(upsert_jid(base, BOB), t + 10, Number(link.lastInsertRowid));
+		base.prepare(`INSERT INTO labels (label_name) VALUES ('family')`).run();
+	}
+	base.close();
+	const other = new Database(paths.other);
+	{
+		const link = other.prepare(`INSERT INTO call_link (token, creator_jid_row_id) VALUES ('tokB', 0)`).run();
+		other.prepare(
+			`INSERT INTO call_log (jid_row_id, from_me, call_id, transaction_id, timestamp, call_link_row_id)
+			 VALUES (?, 0, 'CALL-B', 0, ?, ?)`,
+		).run(upsert_jid(other, CAROL), t + 20, Number(link.lastInsertRowid));
+		const label = other.prepare(`INSERT INTO labels (label_name) VALUES ('work')`).run();
+		const m = insert_message(other, { chat_jid: ALICE, key_id: "B1", from_me: 0, timestamp: t + 30 });
+		other.prepare(`INSERT INTO labeled_messages (label_id, message_row_id) VALUES (?, ?)`)
+			.run(Number(label.lastInsertRowid), m);
+	}
+	other.close();
+
+	const out = await run_merge(paths);
+	const db = new Database(out, { readonly: true });
+	const calls = db.prepare(
+		`SELECT c.call_id, l.token FROM call_log c JOIN call_link l ON l._id = c.call_link_row_id ORDER BY c.call_id`,
+	).all();
+	expect(calls).toEqual([{ call_id: "CALL-A", token: "tokA" }, { call_id: "CALL-B", token: "tokB" }]);
+	const labeled = db.prepare(
+		`SELECT l.label_name, m.key_id FROM labeled_messages lm
+		 JOIN labels l ON l._id = lm.label_id JOIN message m ON m._id = lm.message_row_id`,
+	).all();
+	expect(labeled).toEqual([{ label_name: "work", key_id: "B1" }]);
+	db.close();
+});
+
 test("merge is idempotent when the other db has nothing new", async () => {
 	const t = 3_000_000;
 	const shared = [
