@@ -80,7 +80,11 @@ const REF_RULES: readonly { pattern: RegExp; parent: string }[] = [
 	{ pattern: /^(?:.*_)?message_row_id$/,                    parent: "message" },
 	{ pattern: /^(?:.*_)?message_table_id$/,                  parent: "message" },
 	{ pattern: /^message_add_on_row_id$/,                     parent: "message_add_on" },
-	{ pattern: /^call_logs?_row_id$/,                         parent: "call_log" },
+	{ pattern: /^call_log_row_id$/,                           parent: "call_log" },
+	// The plural is NOT call_log: missed_call_log_participant.call_logs_row_id
+	// references missed_call_logs._id, per the app's own cascade trigger
+	// (missed_call_logs_bd_for_missed_call_log_participant_trigger).
+	{ pattern: /^call_logs_row_id$/,                          parent: "missed_call_logs" },
 	{ pattern: /^call_link_row_id$/,                          parent: "call_link" },
 	{ pattern: /^bcall_session_row_id$/,                      parent: "bcall_session" },
 	// label_id, not *_row_id: labeled_messages/labeled_jid point at labels._id.
@@ -202,11 +206,13 @@ function quote_path(path: string): string {
 }
 
 /**
+ * Exported so the tests can audit the rules against the schema's own
+ * cascade-DELETE triggers.
  * @param column Column name to classify.
  * @returns Name of the table whose _id space the column references, or
  *          undefined for plain data columns.
  */
-function ref_parent_of(column: string): string | undefined {
+export function ref_parent_of(column: string): string | undefined {
 	if (column === "_id") {
 		return undefined;
 	}

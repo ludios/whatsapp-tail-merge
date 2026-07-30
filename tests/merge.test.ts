@@ -7,7 +7,7 @@ import { afterEach, beforeAll, beforeEach, expect, test } from "vitest";
 import { assert as fc_assert, asyncProperty, integer, record, tuple } from "fast-check";
 import Database from "better-sqlite3";
 import { configureSync } from "@logtape/logtape";
-import { Merger } from "../src/merge.ts";
+import { Merger, ref_parent_of } from "../src/merge.ts";
 import {
 	chat_keys_in_display_order, clone_db, create_schema_db, insert_message, insert_reaction, upsert_chat, upsert_jid,
 	type TestMessage,
@@ -63,6 +63,18 @@ function build_diverged(shared: TestMessage[], base_tail: TestMessage[], other_t
 		d.close();
 	}
 	return { base, other };
+}
+
+/**
+ * @param m Regex match whose groups a..b-1 are alternative spellings of one identifier.
+ * @param a First group index (1-based, inclusive).
+ * @param b Last group index (exclusive).
+ * @returns The captured identifier.
+ */
+function pick_capture(m: RegExpExecArray, a: number, b: number): string {
+	const found = m.slice(a, b).find((x) => x !== undefined);
+	expect(found).toBeDefined();
+	return found!;
 }
 
 /**
@@ -560,6 +572,84 @@ test("a failed merge removes its output; inputs stay byte-identical; existing ou
 	const refusing = new Merger({ base_path: paths.base, other_path: paths.other, out_path: out, vacuum: false });
 	await expect(refusing.run()).rejects.toThrow(/already exists/);
 	expect(readFileSync(out, "utf8")).toBe("precious");
+});
+
+test("missed-call participants follow missed_call_logs, whose id space is not call_log's", async () => {
+	const t = 14_000_000;
+	const shared = [{ chat_jid: ALICE, key_id: "S1", from_me: 0, timestamp: t + 1 }];
+	const paths = build_diverged(shared, [], []);
+	// Each side records its own missed group call, so missed_call_logs._id
+	// collides across the fork; participants hang off that id.
+	const add_missed_call = (db: Database.Database, key_id: string, ts: number, participant_raw: string): void => {
+		const m = insert_message(db, { chat_jid: ALICE, key_id, from_me: 0, timestamp: ts });
+		const call = db.prepare(`INSERT INTO missed_call_logs (message_row_id, timestamp, video_call) VALUES (?, ?, 0)`).run(m, ts);
+		db.prepare(`INSERT INTO missed_call_log_participant (call_logs_row_id, jid, call_result) VALUES (?, ?, 5)`)
+			.run(Number(call.lastInsertRowid), participant_raw);
+	};
+	const base = new Database(paths.base);
+	add_missed_call(base, "MISS-A", t + 10, BOB);
+	base.close();
+	const other = new Database(paths.other);
+	add_missed_call(other, "MISS-B", t + 20, CAROL);
+	other.close();
+
+	const out = await run_merge(paths);
+	const db = new Database(out, { readonly: true });
+	const participants = db.prepare(
+		`SELECT m.key_id, p.jid FROM missed_call_log_participant p
+		 JOIN missed_call_logs c ON c._id = p.call_logs_row_id
+		 JOIN message m ON m._id = c.message_row_id ORDER BY m.key_id`,
+	).all();
+	expect(participants).toEqual([{ key_id: "MISS-A", jid: BOB }, { key_id: "MISS-B", jid: CAROL }]);
+	db.close();
+});
+
+test("REF_RULES agree with the schema's own cascade-DELETE triggers", () => {
+	const db = create_schema_db(join(dir, "trigger-audit.db"));
+	const triggers = db.prepare(
+		`SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL`,
+	).all() as { name: string; tbl_name: string; sql: string }[];
+	db.close();
+	// WhatsApp's BEFORE-DELETE cascades ("DELETE FROM child WHERE col = OLD.key")
+	// are the schema's own statement of which id space a column lives in.
+	const ident = String.raw`(?:"([^"]+)"|\x60([^\x60]+)\x60|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))`;
+	const cascade = new RegExp(
+		String.raw`DELETE\s+FROM\s+${ident}\s+WHERE\s+${ident}\s*=\s*(?:OLD|old)\.${ident}`,
+		"giu",
+	);
+	// Relations the rules deliberately leave alone: TEXT protocol/global ids
+	// copied verbatim, and quick-reply state tables that are not merged.
+	const allowlist = new Set([
+		"bot_memory_metadata.memory_annotated_user_message_key_id",
+		"payment_background_order.background_id",
+		"quick_reply_attachments.quick_reply_id",
+		"quick_reply_keywords.quick_reply_id",
+		"quick_reply_usage.quick_reply_id",
+	]);
+	const unexplained = new Set<string>();
+	for (const t of triggers) {
+		cascade.lastIndex = 0;
+		for (let m = cascade.exec(t.sql); m !== null; m = cascade.exec(t.sql)) {
+			const child = pick_capture(m, 1, 5);
+			const column = pick_capture(m, 5, 9);
+			const parent_column = pick_capture(m, 9, 13);
+			if (/fts/.test(child)) {
+				continue; // search shadow tables are skipped and rebuilt
+			}
+			const ours = ref_parent_of(column);
+			if (ours === t.tbl_name) {
+				continue; // direct agreement
+			}
+			if (ours !== undefined && ref_parent_of(parent_column) === ours) {
+				continue; // same id space through a PK-as-ref chain (message_quoted etc.)
+			}
+			if (allowlist.has(`${child}.${column}`)) {
+				continue;
+			}
+			unexplained.add(`${child}.${column} -> ${t.tbl_name}.${parent_column}`);
+		}
+	}
+	expect([...unexplained].toSorted()).toEqual([]);
 });
 
 test("merge is idempotent when the other db has nothing new", async () => {
