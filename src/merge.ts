@@ -139,6 +139,12 @@ const SKIP_TABLES = new Set([
 /** Table-name patterns never copied (search indexes get rebuilt by the app). */
 const SKIP_PATTERNS: readonly RegExp[] = [/fts/];
 
+/**
+ * Tables with no row-id refs at all, merged by their own content-addressed
+ * key in a dedicated pass instead of the anchor machinery.
+ */
+const CONTENT_KEYED_TABLES = new Set(["media_hash_thumbnail"]);
+
 /** Chat columns that point into message/message_add_on id spaces. */
 const CHAT_MSG_REF = /(?:message_row_id|message_sort_id|reaction_row_id)$/;
 
@@ -909,7 +915,7 @@ export class Merger {
 			}
 		}
 		for (const t of shared) {
-			if (!candidates.has(t)) {
+			if (!candidates.has(t) && !CONTENT_KEYED_TABLES.has(t)) {
 				this.note_skip(t);
 			}
 		}
@@ -956,6 +962,37 @@ export class Merger {
 			this.note_skip(t);
 		}
 		return order;
+	}
+
+	/**
+	 * media_hash_thumbnail is a content-addressed thumbnail store keyed by
+	 * the media's file hash (message_media.file_hash joins straight onto it;
+	 * WhatsApp-Chat-Exporter reads it the same way). It carries no row-id
+	 * refs, so the rows referenced by the merged message_media content are
+	 * copied verbatim where the base lacks the hash — without them, media
+	 * merged from the other phone would render without thumbnails. Runs
+	 * after the satellites so message_media is complete.
+	 */
+	merge_media_hash_thumbnail(): void {
+		if (!this.both_have("media_hash_thumbnail") || !this.both_have("message_media")) {
+			return;
+		}
+		const columns = this.common_columns("media_hash_thumbnail");
+		if (!columns.includes("media_hash") || !this.common_columns("message_media").includes("file_hash")) {
+			return;
+		}
+		const inserted = this.db
+			.prepare(
+				`INSERT INTO main.media_hash_thumbnail (${columns.map(quote_ident).join(", ")}) ` +
+				`SELECT ${columns.map((c) => `x.${quote_ident(c)}`).join(", ")} FROM src.media_hash_thumbnail x ` +
+				`WHERE x.media_hash IN (SELECT file_hash FROM main.message_media WHERE file_hash IS NOT NULL) ` +
+				`AND x.media_hash NOT IN (SELECT media_hash FROM main.media_hash_thumbnail)`,
+			)
+			.run().changes;
+		if (inserted > 0) {
+			this.report.tables.set("media_hash_thumbnail", { inserted, matched: 0 });
+			log.info("media_hash_thumbnail: inserted {inserted} thumbnails for merged media", { inserted });
+		}
 	}
 
 	/**
@@ -1267,6 +1304,7 @@ export class Merger {
 				for (const table of this.plan_satellites()) {
 					this.copy_satellite(table);
 				}
+				this.merge_media_hash_thumbnail();
 				this.renumber_sort_ids_if_needed();
 				this.fix_chats();
 				this.fix_props_and_backup_changes();

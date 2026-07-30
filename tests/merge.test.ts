@@ -652,6 +652,38 @@ test("REF_RULES agree with the schema's own cascade-DELETE triggers", () => {
 	expect([...unexplained].toSorted()).toEqual([]);
 });
 
+test("content-addressed media thumbnails follow merged media by file hash", async () => {
+	const t = 15_000_000;
+	const shared = [{ chat_jid: ALICE, key_id: "S1", from_me: 1, timestamp: t + 1 }];
+	const paths = build_diverged(shared, [], []);
+	const add_media = (db: Database.Database, key_id: string, ts: number, hash: string, thumb: string | null): void => {
+		const m = insert_message(db, { chat_jid: ALICE, key_id, from_me: 0, timestamp: ts });
+		const chat_id = upsert_chat(db, ALICE);
+		db.prepare(`INSERT INTO message_media (message_row_id, chat_row_id, file_path, file_hash) VALUES (?, ?, ?, ?)`)
+			.run(m, chat_id, `Media/IMG-${key_id}.jpg`, hash);
+		if (thumb !== null) {
+			db.prepare(`INSERT INTO media_hash_thumbnail (media_hash, thumbnail) VALUES (?, ?)`).run(hash, Buffer.from(thumb));
+		}
+	};
+	const base = new Database(paths.base);
+	add_media(base, "A1", t + 10, "hashA", "thumbA");
+	base.close();
+	const other = new Database(paths.other);
+	add_media(other, "B1", t + 20, "hashB", "thumbB");
+	// Same hash as the base's media, different bytes: the base's row must win.
+	other.prepare(`INSERT INTO media_hash_thumbnail (media_hash, thumbnail) VALUES ('hashA', ?)`).run(Buffer.from("thumbA-other"));
+	// A thumbnail no merged media references must not come over.
+	other.prepare(`INSERT INTO media_hash_thumbnail (media_hash, thumbnail) VALUES ('hashX', ?)`).run(Buffer.from("thumbX"));
+	other.close();
+
+	const out = await run_merge(paths);
+	const db = new Database(out, { readonly: true });
+	const thumbs = db.prepare(`SELECT media_hash, thumbnail FROM media_hash_thumbnail ORDER BY media_hash`).all() as
+		{ media_hash: string; thumbnail: Buffer }[];
+	expect(thumbs.map((r) => [r.media_hash, r.thumbnail.toString()])).toEqual([["hashA", "thumbA"], ["hashB", "thumbB"]]);
+	db.close();
+});
+
 test("merge is idempotent when the other db has nothing new", async () => {
 	const t = 3_000_000;
 	const shared = [
