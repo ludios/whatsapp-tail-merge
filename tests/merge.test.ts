@@ -215,6 +215,70 @@ test("ambiguous identity match fails closed with a clear error", async () => {
 	await expect(run_merge(paths)).rejects.toThrow(/match multiple/);
 });
 
+test("poll votes: shared-poll votes hit the base's option rows, new-poll votes get remapped ids", async () => {
+	const t = 6_000_000;
+
+	const add_poll = (db: Database.Database, key_id: string, ts: number, shas: string[]): void => {
+		const poll = insert_message(db, { chat_jid: ALICE, key_id, from_me: 1, timestamp: ts, text: `poll ${key_id}` });
+		db.prepare(`INSERT INTO message_poll (message_row_id, selectable_options_count) VALUES (?, 1)`).run(poll);
+		for (const sha of shas) {
+			db.prepare(`INSERT INTO message_poll_option (message_row_id, option_sha256, option_name) VALUES (?, ?, ?)`)
+				.run(poll, sha, `option ${sha}`);
+		}
+	};
+	const add_vote = (db: Database.Database, poll_key: string, vote_key: string, sha: string): void => {
+		const poll = (db.prepare(`SELECT _id, chat_row_id FROM message WHERE key_id = ?`).get(poll_key) as
+			{ _id: number; chat_row_id: number });
+		const r = db.prepare(
+			`INSERT INTO message_add_on (chat_row_id, from_me, key_id, sender_jid_row_id, parent_message_row_id, timestamp, message_add_on_type)
+			 VALUES (?, 0, ?, 0, ?, ?, 3)`,
+		).run(poll.chat_row_id, vote_key, poll._id, t + 500);
+		const vote_id = Number(r.lastInsertRowid);
+		db.prepare(`INSERT INTO message_add_on_poll_vote (message_add_on_row_id, sender_timestamp) VALUES (?, ?)`)
+			.run(vote_id, t + 500);
+		const opt = db.prepare(`SELECT _id FROM message_poll_option WHERE message_row_id = ? AND option_sha256 = ?`)
+			.get(poll._id, sha) as { _id: number };
+		db.prepare(`INSERT INTO message_add_on_poll_vote_selected_option (message_add_on_row_id, message_poll_option_id) VALUES (?, ?)`)
+			.run(vote_id, opt._id);
+	};
+
+	const shared = [{ chat_jid: ALICE, key_id: "S1", from_me: 1, timestamp: t + 1 }];
+	const paths = build_diverged(shared, [], []);
+	// The shared poll predates the fork: both clones get identical rows.
+	for (const path of [paths.base, paths.other]) {
+		const db = new Database(path);
+		add_poll(db, "POLL", t + 10, ["SHA-YES", "SHA-NO"]);
+		db.close();
+	}
+	// Each side then gains its own new poll, so option _ids collide across the
+	// fork; the other side also votes on the *shared* poll and on its own.
+	const base = new Database(paths.base);
+	add_poll(base, "POLL-A", t + 100, ["SHA-A1", "SHA-A2"]);
+	base.close();
+	const other = new Database(paths.other);
+	add_poll(other, "POLL-B", t + 110, ["SHA-B1", "SHA-B2"]);
+	add_vote(other, "POLL", "V1", "SHA-NO");
+	add_vote(other, "POLL-B", "V2", "SHA-B2");
+	other.close();
+
+	const out = await run_merge(paths);
+	const db = new Database(out, { readonly: true });
+	const votes = db.prepare(
+		`SELECT a.key_id AS vote, po.option_sha256 AS sha, pm.key_id AS poll
+		 FROM message_add_on_poll_vote_selected_option so
+		 JOIN message_add_on a ON a._id = so.message_add_on_row_id
+		 JOIN message_poll_option po ON po._id = so.message_poll_option_id
+		 JOIN message pm ON pm._id = po.message_row_id
+		 ORDER BY a.key_id`,
+	).all();
+	expect(votes).toEqual([
+		{ vote: "V1", sha: "SHA-NO", poll: "POLL" },
+		{ vote: "V2", sha: "SHA-B2", poll: "POLL-B" },
+	]);
+	expect(db.prepare(`SELECT count(*) n FROM message_add_on_poll_vote`).get()).toEqual({ n: 2 });
+	db.close();
+});
+
 test("merge is idempotent when the other db has nothing new", async () => {
 	const t = 3_000_000;
 	const shared = [

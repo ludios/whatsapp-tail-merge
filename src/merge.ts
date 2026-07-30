@@ -113,6 +113,22 @@ const SKIP_PATTERNS: readonly RegExp[] = [/fts/];
 const CHAT_MSG_REF = /(?:message_row_id|message_sort_id|reaction_row_id)$/;
 
 /**
+ * Satellites whose ids are referenced from tables anchored on a *different*
+ * root: message_add_on_poll_vote_selected_option (anchored on the vote
+ * add-on) points into message_poll_option (anchored on the poll message).
+ * Copying alone maps only rows whose own anchor is new, so for these tables
+ * the id map is additionally filled with *matched* rows — src rows
+ * identified with an existing base row via the listed columns (refs compared
+ * after remapping). A vote cast on the other phone for a poll both
+ * databases share then points at the base's copy of that option.
+ * XXX: message_poll_option.vote_total is a cached tally; merged-in votes do
+ * not bump it here, assuming the app recounts from the vote add-ons.
+ */
+const SATELLITE_MATCH_KEYS: ReadonlyMap<string, readonly string[]> = new Map([
+	["message_poll_option", ["message_row_id", "option_sha256"]],
+]);
+
+/**
  * A message row counts as "displayable" for chat preview purposes.
  * Condition lifted from WhatsApp-Db-Merger's fix_chat.
  * @param alias SQL alias of the message table in the surrounding query.
@@ -446,16 +462,19 @@ export class Merger {
 	 * either way an id map would silently glue unrelated rows together.
 	 * Reachable in practice because UNIQUE indexes do not deduplicate NULLs
 	 * (e.g. two NULL-sender messages sharing a key, or unnamed labels).
-	 * @param table Root table being matched.
+	 * @param table Table being matched.
 	 * @param match SQL join condition over aliases x (src) and d (main).
 	 * @param match_on Column names forming the identity, for the error text.
+	 * @param id_column Row id column present on both sides.
+	 * @param where Extra SQL filter over the joined rows (may use x and d).
 	 */
-	private assert_unambiguous_match(table: string, match: string, match_on: string[]): void {
+	private assert_unambiguous_match(table: string, match: string, match_on: readonly string[], id_column = "_id", where = "1"): void {
 		const t = quote_ident(table);
-		for (const [side, key] of [["source", "x._id"], ["base", "d._id"]] as const) {
+		const id = quote_ident(id_column);
+		for (const [side, key] of [["source", `x.${id}`], ["base", `d.${id}`]] as const) {
 			const n = this.scalar<number>(
 				`SELECT count(*) FROM (SELECT ${key} FROM src.${t} x JOIN main.${t} d ON ${match} ` +
-				`GROUP BY ${key} HAVING count(*) > 1)`,
+				`WHERE ${where} GROUP BY ${key} HAVING count(*) > 1)`,
 			);
 			if (n > 0) {
 				throw new MergeError(
@@ -736,6 +755,38 @@ export class Merger {
 	}
 
 	/**
+	 * Fills a satellite's id map with matched rows: src rows whose match_on
+	 * columns (refs remapped) identify an existing base row. Rows with NULL
+	 * in any match column stay unmatched — a NULL identity cannot be
+	 * compared safely; refs to them later degrade to NULL with a warning.
+	 * @param table Satellite with an own id column, listed in
+	 *              SATELLITE_MATCH_KEYS.
+	 * @param match_on Identity columns to compare.
+	 */
+	private match_satellite(table: string, match_on: readonly string[]): void {
+		const t = quote_ident(table);
+		const own_id = this.own_id_column(table);
+		A(own_id !== undefined, `satellite ${table} has no own id to map`);
+		const common = this.common_columns(table);
+		if (!match_on.every((c) => common.includes(c))) {
+			log.warn("satellite {table}: identity columns {match_on} missing on one side; shared rows stay unmapped", {
+				table, match_on,
+			});
+			return;
+		}
+		const id = quote_ident(own_id);
+		this.ensure_map(table);
+		const map = `temp.${quote_ident(`map_${table}`)}`;
+		const not_null = match_on.map((c) => `x.${quote_ident(c)} IS NOT NULL`).join(" AND ");
+		const match = match_on.map((c) => `d.${quote_ident(c)} IS ${this.remap_expr(c).expr}`).join(" AND ");
+		this.assert_unambiguous_match(table, match, match_on, own_id, not_null);
+		this.db.exec(
+			`INSERT INTO ${map} (old_id, new_id, inserted) ` +
+			`SELECT x.${id}, d.${id}, 0 FROM src.${t} x JOIN main.${t} d ON ${match} WHERE ${not_null}`,
+		);
+	}
+
+	/**
 	 * Copies the satellite rows belonging to newly inserted anchor rows, with
 	 * every recognized ref column remapped. Tables owning an id column (`_id`
 	 * or another non-ref INTEGER PRIMARY KEY) get fresh ids and an id map so
@@ -750,6 +801,10 @@ export class Merger {
 		A(anchor !== undefined, `satellite ${table} lost its anchor`);
 		const amap = `temp.${quote_ident(`map_${anchor.parent}`)}`;
 		const where = `x.${quote_ident(anchor.column)} IN (SELECT old_id FROM ${amap} WHERE inserted = 1)`;
+		const match_key = SATELLITE_MATCH_KEYS.get(table);
+		if (match_key !== undefined) {
+			this.match_satellite(table, match_key);
+		}
 		const total = this.scalar<number>(`SELECT count(*) FROM src.${t} x WHERE ${where}`);
 		if (total === 0) {
 			return;
