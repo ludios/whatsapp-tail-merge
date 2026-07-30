@@ -1,0 +1,79 @@
+# wa-tail-merge
+
+Merges the recently-diverged tails of two decrypted WhatsApp-for-Android
+`msgstore.db` files that share most of their history (post-2021 schema, the
+one with `message`/`chat`/`jid` tables). Typical cause: a backup was restored
+on a second phone and both kept receiving messages for a while.
+
+The base database is copied to the output (inputs are never written to), the
+other database is attached, and everything the other has that the base lacks
+is inserted with all row-id references remapped: contacts (`jid`), chats,
+group membership, `lid`↔jid pairs, calls, messages, add-ons
+(reactions/polls/pins), and every satellite table hanging off those (media,
+quotes, vcards, receipts, locations, system-message details, …).
+
+## Usage
+
+```sh
+pnpm install
+pnpm merge --base newer.db --other older.db --out merged.db
+```
+
+Pick as `--base` the database whose device state (drafts, mute settings,
+read positions, group membership) you want to win; message content merges
+symmetrically either way. `--help` lists the remaining flags
+(`--force-sort-renumber`, `--no-vacuum`, `--verbose`).
+
+## How it works
+
+1. Copy base → out via SQLite's online backup API; `ATTACH` the other file.
+2. Sanity checks: post-2021 schema markers and `integrity_check` on both.
+3. Drop the output's triggers for the duration (restored at the end), as
+   WhatsApp-Db-Merger does; the FTS/cascade triggers must not fire mid-merge.
+4. Root tables get full old→new id maps in temp tables. Row identity uses
+   WhatsApp's own UNIQUE indexes: `jid(raw_string)`, `chat(jid_row_id)`,
+   `message`/`message_add_on (chat_row_id, from_me, key_id, sender_jid_row_id)`,
+   `call_log (jid_row_id, from_me, call_id, transaction_id)`.
+5. Satellite tables are discovered by column-name conventions
+   (`*_message_row_id`, `*jid_row_id`, `*chat_row_id`, `vcard_row_id`, …),
+   topologically sorted, and rows belonging to newly inserted anchors are
+   copied with refs remapped. Unknown positive refs become NULL with a
+   logged count, never silently wrong ids.
+6. Post-fixes: `message.sort_id` is renumbered by `(timestamp, _id)` when
+   the tails interleave (that column exists precisely so display order can
+   diverge from insertion order); chat preview columns, `sort_timestamp`,
+   and reaction pointers are repaired for chats that gained messages;
+   `props.fts_ready = 0` forces a search-index rebuild; `backup_changes`
+   is cleared.
+7. Audit: message keys unique, no orphaned satellites, `integrity_check`.
+   Everything runs in one transaction; any failure rolls back.
+
+## What is not merged
+
+State and legacy tables where the base's version should win are skipped and
+reported when the other side has rows there: `receipts`, `message_thumbnails`,
+`messages_quotes`, `group_participants(_history)`, `frequent(s)`,
+`media_refs`, `status(_list)`, `user_device(_info)`, `props`,
+`backup_changes`, and all `*fts*` tables. Receipts/read-state changes to
+*shared* messages on the other device also do not merge — only rows anchored
+to newly copied messages travel. `// XXX` comments in `src/merge.ts` mark
+every judgement call.
+
+## Around this tool
+
+Encrypted `.crypt15` backups are decrypted/re-encrypted with
+[wa-crypt-tools](https://github.com/ElDavoo/wa-crypt-tools) (`wadecrypt` /
+`waencrypt` with the 64-hex-digit backup key). Media files are plain files —
+merge the `Media/` directories by copying. Prior art this borrows from:
+[natario1/whatsapp-database-merger](https://github.com/natario1/whatsapp-database-merger),
+[WhatsApp-Db-Merger](https://github.com/salozubz/WhatsApp-Db-Merger),
+SenCodeMaker's SQL fork, and
+[EkriirkE's WAMerge](https://github.com/EkriirkE/WAMerge).
+
+## Development
+
+```sh
+pnpm lint   # oxlint
+pnpm check  # tsc
+pnpm test   # vitest (unit + fast-check property tests against a real 2025-03 schema dump)
+```
