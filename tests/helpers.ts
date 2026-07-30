@@ -38,7 +38,11 @@ export function create_schema_db(path: string): Database.Database {
 	if (schema_template === undefined) {
 		schema_template = join(tmpdir(), `whatsapp-tail-merge-schema-${process.pid}.db`);
 		const t = new Database(schema_template);
+		// One transaction, or each of the 694 DDL statements fsyncs on its own
+		// auto-commit (~5s total, enough to blow vitest's per-test timeout).
+		t.exec("BEGIN");
 		t.exec(schema_sql);
+		t.exec("COMMIT");
 		t.close();
 	}
 	copyFileSync(schema_template, path);

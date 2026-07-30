@@ -199,7 +199,7 @@ test("property: merged store is the union, displayed in timestamp order", async 
 			.chain((n) => {
 				return tuple(...Array.from({ length: n }, (_, i) => arb_msg(prefix, i, ts_min, ts_max)));
 			})
-			.map((tail) => tail.toSorted((a, b) => a.timestamp - b.timestamp));
+			.map((tail) => [...tail].sort((a, b) => a.timestamp - b.timestamp));
 	};
 	await fc_assert(
 		asyncProperty(
