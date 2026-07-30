@@ -997,8 +997,7 @@ export class Merger {
 	 * If any inserted message is older than what the base already had, its
 	 * appended _id (== sort_id) would render it at the bottom of its chat.
 	 * sort_id exists precisely so display order can diverge from _id (history
-	 * sync uses it), so the whole column is renumbered by (timestamp, _id) and
-	 * chat.*_message_sort_id mirrors are resynced from their *_row_id twins.
+	 * sync uses it), so the whole column is renumbered by (timestamp, _id).
 	 * XXX: renumbering assumes nothing outside chat.* persists sort_id values;
 	 * grep of the 2025-03 schema found no other consumer, but WhatsApp
 	 * internals are unaudited.
@@ -1022,10 +1021,25 @@ export class Merger {
 		);
 		this.db.exec(`CREATE UNIQUE INDEX temp.sort_order_id ON sort_order (id)`);
 		this.db.exec(`UPDATE main.message SET sort_id = (SELECT rn FROM temp.sort_order WHERE id = message._id)`);
-		const sort_columns = this.table_columns("main", "chat").filter((c) => c.endsWith("_message_sort_id"));
+		// chat.*_message_sort_id mirrors are resynced by fix_chats, which runs
+		// right after and covers every chat.
+		this.db.exec(`DROP TABLE temp.sort_order`);
+		this.report.renumbered_sort_ids = true;
+	}
+
+	/**
+	 * Rewrites every chat.*_message_sort_id from the sort_id of the message
+	 * its *_row_id twin points at. Runs over all chats: both the global
+	 * sort_id renumbering and the preview repointing in fix_chats invalidate
+	 * these mirrors, and an UPDATE cannot derive one SET column from another
+	 * in the same statement (the RHS would see the pre-update row).
+	 */
+	private sync_chat_sort_columns(): void {
+		const chat_columns = this.table_columns("main", "chat");
+		const sort_columns = chat_columns.filter((c) => c.endsWith("_message_sort_id"));
 		for (const sc of sort_columns) {
 			const rc = sc.replace(/_sort_id$/, "_row_id");
-			if (!this.table_columns("main", "chat").includes(rc)) {
+			if (!chat_columns.includes(rc)) {
 				continue;
 			}
 			this.db.exec(
@@ -1034,14 +1048,14 @@ export class Merger {
 				`WHERE chat.${quote_ident(rc)} IS NOT NULL`,
 			);
 		}
-		this.db.exec(`DROP TABLE temp.sort_order`);
-		this.report.renumbered_sort_ids = true;
 	}
 
 	/**
 	 * For every chat that gained messages: repoint the preview columns at the
 	 * newest displayable message, refresh sort_timestamp, unhide, and NULL the
 	 * reaction pointers (WhatsApp-Db-Merger does the same; the app recomputes).
+	 * Finishes by resyncing every chat's *_message_sort_id mirrors, covering
+	 * both the repointing here and a prior global sort_id renumbering.
 	 * XXX: read-state columns (last_read_*) keep the base's values, so freshly
 	 * merged messages will show as unread/new until the chat is opened.
 	 */
@@ -1071,8 +1085,6 @@ export class Merger {
 			`) UPDATE main.chat SET ` +
 			`  display_message_row_id = coalesce((SELECT row_id FROM best WHERE chat_id = chat._id), display_message_row_id), ` +
 			`  last_message_row_id    = coalesce((SELECT row_id FROM best WHERE chat_id = chat._id), last_message_row_id), ` +
-			maybe("display_message_sort_id", `(SELECT sort_id FROM main.message WHERE _id = chat.display_message_row_id)`) +
-			maybe("last_message_sort_id",    `(SELECT sort_id FROM main.message WHERE _id = chat.last_message_row_id)`) +
 			maybe("last_message_reaction_row_id",      `NULL`) +
 			maybe("last_seen_message_reaction_row_id", `NULL`) +
 			`  sort_timestamp = coalesce((SELECT latest FROM ts WHERE chat_id = chat._id), sort_timestamp), ` +
@@ -1080,6 +1092,7 @@ export class Merger {
 			`WHERE chat._id IN (SELECT chat_id FROM temp.touched)`,
 		);
 		this.db.exec(`DROP TABLE temp.touched`);
+		this.sync_chat_sort_columns();
 		log.info("repointed preview columns on {n} chats that gained messages", { n: this.report.touched_chats });
 	}
 

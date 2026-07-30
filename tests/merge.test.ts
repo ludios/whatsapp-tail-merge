@@ -480,6 +480,40 @@ test("receipts for shared messages and shared reactions diff-merge; base wins on
 	db.close();
 });
 
+test("chat sort-id mirrors match the messages their row-id twins point at", async () => {
+	const t = 11_000_000;
+	const shared = [
+		{ chat_jid: ALICE, key_id: "S1", from_me: 0, timestamp: t + 1 },
+		{ chat_jid: BOB,   key_id: "S2", from_me: 1, timestamp: t + 2 },
+	];
+	// ALICE's newest message comes from the other side (repoints the preview);
+	// BOB's tails interleave (forces the global sort_id renumbering).
+	const base_tail = [
+		{ chat_jid: BOB, key_id: "A1", from_me: 1, timestamp: t + 200 },
+	];
+	const other_tail = [
+		{ chat_jid: ALICE, key_id: "B1", from_me: 0, timestamp: t + 300 },
+		{ chat_jid: BOB,   key_id: "B2", from_me: 0, timestamp: t + 100 }, // older than A1
+	];
+	const out = await run_merge(build_diverged(shared, base_tail, other_tail));
+	const db = new Database(out, { readonly: true });
+	for (const pair of [["display_message_sort_id", "display_message_row_id"], ["last_message_sort_id", "last_message_row_id"]] as const) {
+		const desynced = db.prepare(
+			`SELECT count(*) n FROM chat WHERE ${pair[1]} IS NOT NULL ` +
+			`AND ${pair[0]} IS NOT (SELECT sort_id FROM message WHERE _id = chat.${pair[1]})`,
+		).get() as { n: number };
+		expect({ column: pair[0], ...desynced }).toEqual({ column: pair[0], n: 0 });
+	}
+	// And the pointer itself is the newest message, with its real sort_id.
+	const alice = db.prepare(
+		`SELECT m.key_id, c.display_message_sort_id = m.sort_id AS twin_ok FROM chat c
+		 JOIN jid j ON j._id = c.jid_row_id JOIN message m ON m._id = c.display_message_row_id
+		 WHERE j.raw_string = ?`,
+	).get(ALICE);
+	expect(alice).toEqual({ key_id: "B1", twin_ok: 1 });
+	db.close();
+});
+
 test("merge is idempotent when the other db has nothing new", async () => {
 	const t = 3_000_000;
 	const shared = [
