@@ -514,6 +514,27 @@ test("chat sort-id mirrors match the messages their row-id twins point at", asyn
 	db.close();
 });
 
+test("shared messages that diverged in place are counted; the base's content is kept", async () => {
+	const t = 12_000_000;
+	const shared = [
+		{ chat_jid: ALICE, key_id: "S1", from_me: 1, timestamp: t + 1, text: "original" },
+		{ chat_jid: ALICE, key_id: "S2", from_me: 0, timestamp: t + 2 },
+	];
+	const paths = build_diverged(shared, [], []);
+	// The other phone saw an edit of S1 that the base never received.
+	const other = new Database(paths.other);
+	other.prepare(`UPDATE message SET text_data = 'edited on the other phone' WHERE key_id = 'S1'`).run();
+	other.close();
+
+	const out = join(dir, "merged.db");
+	const merger = new Merger({ base_path: paths.base, other_path: paths.other, out_path: out, vacuum: false });
+	const report = await merger.run();
+	expect(report.matched_message_diffs).toBe(1);
+	const db = new Database(out, { readonly: true });
+	expect(db.prepare(`SELECT text_data FROM message WHERE key_id = 'S1'`).get()).toEqual({ text_data: "original" });
+	db.close();
+});
+
 test("merge is idempotent when the other db has nothing new", async () => {
 	const t = 3_000_000;
 	const shared = [

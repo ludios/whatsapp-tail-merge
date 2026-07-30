@@ -56,6 +56,12 @@ export interface MergeReport {
 	renumbered_sort_ids: boolean;
 	/** Chats that received at least one new message. */
 	touched_chats: number;
+	/**
+	 * Matched messages whose timestamp/message_type/text_data differ between
+	 * the two databases (edits or revokes seen by only one device — or a
+	 * mismatched pair of input files). The base's version is kept.
+	 */
+	matched_message_diffs: number;
 }
 
 /**
@@ -218,6 +224,7 @@ export class Merger {
 		skipped_nonempty_tables: [],
 		renumbered_sort_ids: false,
 		touched_chats: 0,
+		matched_message_diffs: 0,
 	};
 	private trigger_sql: string[] = [];
 	/** sqlite_master and pragma_table_info are static during a run; cache them. */
@@ -712,6 +719,34 @@ export class Merger {
 		log.info("root {table}: matched {matched}, inserted {inserted}", { table, matched, inserted });
 	}
 
+	/**
+	 * Counts matched messages whose durable content differs between the two
+	 * databases. The merge keeps the base's version either way; the count
+	 * tells the operator whether the fork also *diverged in place* (message
+	 * edits or revokes applied on one device only) — or whether the two
+	 * files do not actually share the history they were assumed to share.
+	 */
+	count_matched_message_diffs(): void {
+		const durable = ["timestamp", "message_type", "text_data"]
+			.filter((c) => this.common_columns("message").includes(c));
+		if (durable.length === 0) {
+			return;
+		}
+		const differs = durable.map((c) => `d.${quote_ident(c)} IS NOT x.${quote_ident(c)}`).join(" OR ");
+		const n = this.scalar<number>(
+			`SELECT count(*) FROM temp.map_message p ` +
+			`JOIN src.message x ON x._id = p.old_id ` +
+			`JOIN main.message d ON d._id = p.new_id ` +
+			`WHERE p.inserted = 0 AND (${differs})`,
+		);
+		this.report.matched_message_diffs = n;
+		if (n > 0) {
+			log.warn("{n} shared messages differ in {columns} between the databases; keeping the base's version", {
+				n, columns: durable,
+			});
+		}
+	}
+
 	// ------------------------------------------------------------------
 	// satellite tables
 	// ------------------------------------------------------------------
@@ -1166,6 +1201,7 @@ export class Merger {
 			this.merge_labels();
 			this.merge_call_log();
 			this.merge_message_like("message");
+			this.count_matched_message_diffs();
 			this.merge_message_like("message_add_on");
 			for (const table of this.plan_satellites()) {
 				this.copy_satellite(table);
