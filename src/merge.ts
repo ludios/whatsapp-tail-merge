@@ -46,6 +46,13 @@ export interface TableReport {
 	inserted: number;
 	/** Source rows recognized as already present (matched, not copied). */
 	matched: number;
+	/**
+	 * Source rows not copied because a ref column the output schema declares
+	 * NOT NULL dangles: the parent row is missing even in the other database
+	 * (e.g. messages left behind by an imperfectly cascaded chat deletion),
+	 * so the row is an invisible orphan there and cannot exist in the output.
+	 */
+	skipped: number;
 }
 
 export interface MergeReport {
@@ -250,10 +257,11 @@ export class Merger {
 	};
 	private trigger_sql: string[] = [];
 	/** sqlite_master and pragma_table_info are static during a run; cache them. */
-	private readonly names_cache   = new Map<string, string[]>();
-	private readonly columns_cache = new Map<string, string[]>();
-	private readonly common_cache  = new Map<string, string[]>();
-	private readonly pk_cache      = new Map<string, { name: string; type: string }[]>();
+	private readonly names_cache    = new Map<string, string[]>();
+	private readonly columns_cache  = new Map<string, string[]>();
+	private readonly common_cache   = new Map<string, string[]>();
+	private readonly pk_cache       = new Map<string, { name: string; type: string }[]>();
+	private readonly notnull_cache  = new Map<string, Set<string>>();
 
 	constructor(opts: MergeOptions) {
 		this.opts = opts;
@@ -312,6 +320,24 @@ export class Merger {
 			this.pk_cache.set(key, pk);
 		}
 		return pk;
+	}
+
+	/**
+	 * @param schema "main" or "src".
+	 * @param table Table to describe.
+	 * @returns Names of the table's columns declared NOT NULL.
+	 */
+	private not_null_columns(schema: string, table: string): Set<string> {
+		const key = `${schema}.${table}`;
+		let cols = this.notnull_cache.get(key);
+		if (cols === undefined) {
+			const rows = this.db
+				.prepare(`SELECT name FROM pragma_table_info(?, ?) WHERE "notnull" != 0`)
+				.all(table, schema) as { name: string }[];
+			cols = new Set(rows.map((r) => r.name));
+			this.notnull_cache.set(key, cols);
+		}
+		return cols;
 	}
 
 	/**
@@ -442,11 +468,51 @@ export class Merger {
 				`WHERE ${where} AND ${c} > 0 AND NOT EXISTS (SELECT 1 FROM ${map} WHERE old_id = ${c})`,
 			);
 			if (n > 0) {
-				log.warn("table {table}.{column}: {n} dangling refs to {parent} will be NULL in the output", {
-					table, column, n, parent,
-				});
+				if (this.not_null_columns("main", table).has(column)) {
+					log.warn("table {table}.{column}: {n} refs to {parent} dangle even in the other db; column is NOT NULL, skipping those orphaned rows", {
+						table, column, n, parent,
+					});
+				} else {
+					log.warn("table {table}.{column}: {n} dangling refs to {parent} will be NULL in the output", {
+						table, column, n, parent,
+					});
+				}
 			}
 		}
+	}
+
+	/**
+	 * Narrows a copy filter to exclude rows that cannot exist in the output:
+	 * rows whose ref would degrade to NULL (dangling, or already NULL in the
+	 * other database) in a column the output schema declares NOT NULL. Such a
+	 * row's parent is missing at the source — WhatsApp only reaches rows by
+	 * joining through their parents, so it is an invisible orphan there, not
+	 * data this merge could preserve.
+	 * @param table Src table being copied.
+	 * @param columns Columns that will be inserted.
+	 * @param where SQL filter over src alias `x` selecting the copy candidates.
+	 * @returns The narrowed filter, and how many candidate rows it excludes.
+	 */
+	private skip_orphan_rows(table: string, columns: string[], where: string): { where: string; skipped: number } {
+		const not_null = this.not_null_columns("main", table);
+		const conds: string[] = [];
+		for (const column of columns) {
+			const parent = ref_parent_of(column);
+			if (parent === undefined || !this.maps.has(parent) || !not_null.has(column)) {
+				continue;
+			}
+			const c = `x.${quote_ident(column)}`;
+			const map = `temp.${quote_ident(`map_${parent}`)}`;
+			conds.push(`(${c} IS NULL OR (${c} > 0 AND NOT EXISTS (SELECT 1 FROM ${map} WHERE old_id = ${c})))`);
+		}
+		if (conds.length === 0) {
+			return { where, skipped: 0 };
+		}
+		const orphaned = conds.join(" OR ");
+		const skipped = this.scalar<number>(
+			`SELECT count(*) FROM src.${quote_ident(table)} x WHERE ${where} AND (${orphaned})`,
+		);
+		return { where: `${where} AND NOT (${orphaned})`, skipped };
 	}
 
 	// ------------------------------------------------------------------
@@ -618,11 +684,12 @@ export class Merger {
 		const columns = this.common_columns(table).filter((c) => c !== "_id");
 		const warnable = columns.filter((c) => null_columns === null || !null_columns.test(c));
 		this.warn_dangling_refs(table, warnable, `x._id NOT IN (SELECT old_id FROM ${map})`);
+		const { where, skipped } = this.skip_orphan_rows(table, warnable, `x._id NOT IN (SELECT old_id FROM ${map})`);
 		this.db.exec(
 			`CREATE TABLE temp.pending AS ` +
 			`SELECT x._id AS old_id, ` +
 			`  (SELECT coalesce(max(_id), 0) FROM main.${t}) + row_number() OVER (ORDER BY ${order_by}) AS new_id ` +
-			`FROM src.${t} x WHERE x._id NOT IN (SELECT old_id FROM ${map})`,
+			`FROM src.${t} x WHERE ${where}`,
 		);
 		const exprs = columns.map((c) => {
 			if (null_columns !== null && null_columns.test(c)) {
@@ -641,9 +708,25 @@ export class Merger {
 		this.db.exec(`DROP TABLE temp.pending`);
 
 		const total = this.scalar<number>(`SELECT count(*) FROM src.${t}`);
-		A.eq(matched + inserted, total, `${table}: matched ${matched} + inserted ${inserted} != ${total} source rows`);
-		this.report.tables.set(table, { inserted, matched });
-		log.info("root {table}: matched {matched}, inserted {inserted}", { table, matched, inserted });
+		A.eq(matched + inserted + skipped, total, `${table}: matched ${matched} + inserted ${inserted} + skipped ${skipped} != ${total} source rows`);
+		this.report.tables.set(table, { inserted, matched, skipped });
+		this.log_root_result(table, matched, inserted, skipped);
+	}
+
+	/**
+	 * @param table Root table just merged.
+	 * @param matched Rows identified with existing base rows.
+	 * @param inserted Rows copied in.
+	 * @param skipped Orphaned rows excluded by skip_orphan_rows.
+	 */
+	private log_root_result(table: string, matched: number, inserted: number, skipped: number): void {
+		if (skipped > 0) {
+			log.info("root {table}: matched {matched}, inserted {inserted}, skipped {skipped} orphaned rows", {
+				table, matched, inserted, skipped,
+			});
+		} else {
+			log.info("root {table}: matched {matched}, inserted {inserted}", { table, matched, inserted });
+		}
 	}
 
 	/** jid: identity is the raw_string (index verified UNIQUE in real schemas). */
@@ -680,15 +763,20 @@ export class Merger {
 		const exprs = columns.map((c) => this.remap_expr(c).expr);
 		const lid = this.remap_expr("lid_row_id").expr;
 		const jid = this.remap_expr("jid_row_id").expr;
+		const missing = `NOT EXISTS (SELECT 1 FROM main.jid_map d WHERE d.lid_row_id IS ${lid} AND d.jid_row_id IS ${jid})`;
+		const { where, skipped } = this.skip_orphan_rows("jid_map", columns, missing);
 		const inserted = this.db
 			.prepare(
 				`INSERT INTO main.jid_map (${columns.map(quote_ident).join(", ")}) ` +
-				`SELECT ${exprs.join(", ")} FROM src.jid_map x ` +
-				`WHERE NOT EXISTS (SELECT 1 FROM main.jid_map d WHERE d.lid_row_id IS ${lid} AND d.jid_row_id IS ${jid})`,
+				`SELECT ${exprs.join(", ")} FROM src.jid_map x WHERE ${where}`,
 			)
 			.run().changes;
-		this.report.tables.set("jid_map", { inserted, matched: 0 });
-		log.info("jid_map: inserted {inserted} lid↔jid pairs", { inserted });
+		this.report.tables.set("jid_map", { inserted, matched: 0, skipped });
+		if (skipped > 0) {
+			log.info("jid_map: inserted {inserted} lid↔jid pairs, skipped {skipped} orphaned", { inserted, skipped });
+		} else {
+			log.info("jid_map: inserted {inserted} lid↔jid pairs", { inserted });
+		}
 	}
 
 	/** Call links (group-call join tokens); identity is the UNIQUE token. */
@@ -731,7 +819,10 @@ export class Merger {
 	 * and a missed match here would duplicate a shared message; genuine
 	 * NULL/0 twin rows trip the ambiguity guard instead. sort_id is set to
 	 * the new _id at insert (WAMerge.py does the same); interleaving is
-	 * handled afterwards by renumber_sort_ids_if_needed.
+	 * handled afterwards by renumber_sort_ids_if_needed. Rows whose chat is
+	 * gone even at the source (real databases contain such orphans, left by
+	 * imperfectly cascaded chat deletions) are skipped via skip_orphan_rows:
+	 * chat_row_id is NOT NULL, so they cannot exist in the output.
 	 * @param table "message" or "message_add_on".
 	 */
 	merge_message_like(table: string): void {
@@ -756,8 +847,9 @@ export class Merger {
 
 		const skip = new Set(["_id", "sort_id"]);
 		const columns = this.common_columns(table).filter((c) => !skip.has(c));
-		const where = `x._id NOT IN (SELECT old_id FROM ${map})`;
-		this.warn_dangling_refs(table, columns, where);
+		const unmatched = `x._id NOT IN (SELECT old_id FROM ${map})`;
+		this.warn_dangling_refs(table, columns, unmatched);
+		const { where, skipped } = this.skip_orphan_rows(table, columns, unmatched);
 		this.db.exec(
 			`CREATE TABLE temp.pending AS ` +
 			`SELECT x._id AS old_id, ` +
@@ -778,9 +870,9 @@ export class Merger {
 		this.db.exec(`DROP TABLE temp.pending`);
 
 		const total = this.scalar<number>(`SELECT count(*) FROM src.${t}`);
-		A.eq(matched + inserted, total, `${table}: matched ${matched} + inserted ${inserted} != ${total} source rows`);
-		this.report.tables.set(table, { inserted, matched });
-		log.info("root {table}: matched {matched}, inserted {inserted}", { table, matched, inserted });
+		A.eq(matched + inserted + skipped, total, `${table}: matched ${matched} + inserted ${inserted} + skipped ${skipped} != ${total} source rows`);
+		this.report.tables.set(table, { inserted, matched, skipped });
+		this.log_root_result(table, matched, inserted, skipped);
 	}
 
 	/**
@@ -990,7 +1082,7 @@ export class Merger {
 			)
 			.run().changes;
 		if (inserted > 0) {
-			this.report.tables.set("media_hash_thumbnail", { inserted, matched: 0 });
+			this.report.tables.set("media_hash_thumbnail", { inserted, matched: 0, skipped: 0 });
 			log.info("media_hash_thumbnail: inserted {inserted} thumbnails for merged media", { inserted });
 		}
 	}
@@ -1073,15 +1165,16 @@ export class Merger {
 		// Normally a satellite row travels only with a newly inserted anchor.
 		// Receipt tables additionally copy rows of *matched* anchors when the
 		// base lacks that (anchor, recipient) key.
-		const where = diff_key === undefined
+		const candidates = diff_key === undefined
 			? `x.${quote_ident(anchor.column)} IN (SELECT old_id FROM ${amap} WHERE inserted = 1)`
 			: `x.${quote_ident(anchor.column)} IN (SELECT old_id FROM ${amap}) AND NOT EXISTS ` +
 			  `(SELECT 1 FROM main.${t} d WHERE ${diff_key.map((c) => `d.${quote_ident(c)} IS ${this.remap_expr(c).expr}`).join(" AND ")})`;
-		const total = this.scalar<number>(`SELECT count(*) FROM src.${t} x WHERE ${where}`);
+		const total = this.scalar<number>(`SELECT count(*) FROM src.${t} x WHERE ${candidates}`);
 		if (total === 0) {
 			return;
 		}
-		this.warn_dangling_refs(table, columns, where);
+		this.warn_dangling_refs(table, columns, candidates);
+		const { where, skipped } = this.skip_orphan_rows(table, columns, candidates);
 
 		const data_columns = columns.filter((c) => c !== id_column);
 		const exprs = data_columns.map((c) => this.remap_expr(c).expr);
@@ -1112,11 +1205,17 @@ export class Merger {
 				)
 				.run().changes;
 		}
-		A.eq(inserted, total, `satellite ${table}: expected to copy ${total} rows`);
-		this.report.tables.set(table, { inserted, matched: 0 });
-		log.info("satellite {table}: inserted {inserted} rows (anchor {anchor})", {
-			table, inserted, anchor: anchor.column,
-		});
+		A.eq(inserted + skipped, total, `satellite ${table}: inserted ${inserted} + skipped ${skipped} != ${total} candidate rows`);
+		this.report.tables.set(table, { inserted, matched: 0, skipped });
+		if (skipped > 0) {
+			log.info("satellite {table}: inserted {inserted} rows, skipped {skipped} orphaned (anchor {anchor})", {
+				table, inserted, skipped, anchor: anchor.column,
+			});
+		} else {
+			log.info("satellite {table}: inserted {inserted} rows (anchor {anchor})", {
+				table, inserted, anchor: anchor.column,
+			});
+		}
 	}
 
 	// ------------------------------------------------------------------

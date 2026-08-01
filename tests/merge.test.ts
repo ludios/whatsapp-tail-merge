@@ -684,6 +684,60 @@ test("content-addressed media thumbnails follow merged media by file hash", asyn
 	db.close();
 });
 
+test("messages orphaned in the other db (chat row gone) are skipped, not crashed on", async () => {
+	const t = 16_000_000;
+	const shared     = [{ chat_jid: ALICE, key_id: "S1", from_me: 0, timestamp: t + 1 }];
+	const other_tail = [{ chat_jid: BOB,   key_id: "B1", from_me: 0, timestamp: t + 50 }];
+	const paths = build_diverged(shared, [], other_tail);
+	const other = new Database(paths.other);
+	// An orphan as found in real databases: the chat row is gone (imperfectly
+	// cascaded deletion) but its messages remain, referencing a dead chat id.
+	// message.chat_row_id is NOT NULL, so such a row cannot be remapped-to-NULL
+	// like other dangling refs; it must be skipped.
+	other.prepare(
+		`INSERT INTO message (chat_row_id, from_me, key_id, sender_jid_row_id, status, timestamp, message_type, text_data, sort_id)
+		 VALUES (9999, 0, 'ORPH', 0, 0, ?, 0, 'orphan', 9999)`,
+	).run(t + 60);
+	add_receipt(other, "ORPH", CAROL, t + 61);
+	other.close();
+
+	const out = join(dir, "merged.db");
+	const merger = new Merger({ base_path: paths.base, other_path: paths.other, out_path: out, vacuum: false });
+	const report = await merger.run();
+	expect(report.tables.get("message")).toEqual({ matched: 1, inserted: 1, skipped: 1 });
+
+	const db = new Database(out, { readonly: true });
+	expect(db.prepare(`SELECT count(*) n FROM message WHERE key_id = 'ORPH'`).get()).toEqual({ n: 0 });
+	// The orphan's satellite rows must not follow it in.
+	expect(db.prepare(`SELECT count(*) n FROM receipt_user`).get()).toEqual({ n: 0 });
+	// The rest of the tail merges as usual.
+	expect(chat_keys_in_display_order(db, BOB)).toEqual(["B1"]);
+	db.close();
+});
+
+test("satellite rows with a dangling NOT NULL ref are skipped, not crashed on", async () => {
+	const t = 17_000_000;
+	const shared     = [{ chat_jid: ALICE, key_id: "S1", from_me: 0, timestamp: t + 1 }];
+	const other_tail = [{ chat_jid: ALICE, key_id: "B1", from_me: 0, timestamp: t + 50 }];
+	const paths = build_diverged(shared, [], other_tail);
+	const other = new Database(paths.other);
+	// A label assignment whose labels row is gone: label_id dangles and is
+	// NOT NULL, so the row cannot exist in the output.
+	const b1 = (other.prepare(`SELECT _id FROM message WHERE key_id = 'B1'`).get() as { _id: number })._id;
+	other.prepare(`INSERT INTO labeled_messages (label_id, message_row_id) VALUES (9999, ?)`).run(b1);
+	other.close();
+
+	const out = join(dir, "merged.db");
+	const merger = new Merger({ base_path: paths.base, other_path: paths.other, out_path: out, vacuum: false });
+	const report = await merger.run();
+	expect(report.tables.get("labeled_messages")).toEqual({ inserted: 0, matched: 0, skipped: 1 });
+
+	const db = new Database(out, { readonly: true });
+	expect(db.prepare(`SELECT count(*) n FROM labeled_messages`).get()).toEqual({ n: 0 });
+	expect(chat_keys_in_display_order(db, ALICE)).toEqual(["S1", "B1"]);
+	db.close();
+});
+
 test("merge is idempotent when the other db has nothing new", async () => {
 	const t = 3_000_000;
 	const shared = [

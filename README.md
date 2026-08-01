@@ -49,7 +49,10 @@ symmetrically either way. `--help` lists the remaining flags
    other satellites (annotations → vertices, compositions → mentions) are
    followed, topologically sorted, and rows belonging to newly inserted
    anchors are copied with refs remapped. Unknown positive refs become NULL
-   with a logged count, never silently wrong ids.
+   with a logged count, never silently wrong ids; where the column is
+   NOT NULL (e.g. `message.chat_row_id`), the row was an invisible orphan
+   in the other database already — its parent is gone there too — and is
+   skipped with a logged count instead.
 6. Post-fixes: `message.sort_id` is renumbered by `(timestamp, _id)` when
    the tails interleave (that column exists precisely so display order can
    diverge from insertion order); chat preview columns, `sort_timestamp`,

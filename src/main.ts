@@ -111,6 +111,12 @@ async function main(): Promise<void> {
 		for (const [table, r] of inserted) {
 			log.info("  {table}: +{inserted}", { table, inserted: r.inserted });
 		}
+		const orphaned = [...report.tables].filter(([, r]) => r.skipped > 0);
+		if (orphaned.length > 0) {
+			log.warn("skipped rows orphaned in --other (their required parent row is gone there too): {details}", () => ({
+				details: orphaned.map(([table, r]) => `${table}: ${r.skipped}`).join(", "),
+			}));
+		}
 		if (report.skipped_nonempty_tables.length > 0) {
 			log.warn("not merged (state/legacy tables with rows in --other): {tables}", () => ({
 				tables: report.skipped_nonempty_tables.join(", "),
