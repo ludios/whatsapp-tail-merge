@@ -738,6 +738,77 @@ test("satellite rows with a dangling NOT NULL ref are skipped, not crashed on", 
 	db.close();
 });
 
+test("rows already orphaned in the base do not fail the audit", async () => {
+	const t = 18_000_000;
+	const shared     = [{ chat_jid: ALICE, key_id: "S1", from_me: 0, timestamp: t + 1 }];
+	const other_tail = [
+		{ chat_jid: ALICE, key_id: "B1", from_me: 0, timestamp: t + 50 },
+		{ chat_jid: ALICE, key_id: "B2", from_me: 0, timestamp: t + 51 },
+	];
+	const paths = build_diverged(shared, [], other_tail);
+	const base = new Database(paths.base);
+	// Base-native dirt, as found in real databases: an association whose
+	// child message was deleted. The audit must not blame the merge for it.
+	base.prepare(`INSERT INTO message_association (child_message_row_id, parent_message_row_id, association_type) VALUES (9999, 9999, 1)`).run();
+	base.close();
+	const other = new Database(paths.other);
+	// A valid association among the merged tail, so the audit does examine
+	// message_association (it only checks tables that received rows).
+	const b1 = (other.prepare(`SELECT _id FROM message WHERE key_id = 'B1'`).get() as { _id: number })._id;
+	const b2 = (other.prepare(`SELECT _id FROM message WHERE key_id = 'B2'`).get() as { _id: number })._id;
+	other.prepare(`INSERT INTO message_association (child_message_row_id, parent_message_row_id, association_type) VALUES (?, ?, 1)`).run(b2, b1);
+	other.close();
+
+	const out = join(dir, "merged.db");
+	const merger = new Merger({ base_path: paths.base, other_path: paths.other, out_path: out, vacuum: false });
+	const report = await merger.run();
+	expect(report.tables.get("message_association")?.inserted).toBe(1);
+
+	const db = new Database(out, { readonly: true });
+	// The merged association points at the tail's new ids; the base's orphan
+	// row is preserved untouched.
+	expect(db.prepare(`SELECT count(*) n FROM message_association`).get()).toEqual({ n: 2 });
+	db.close();
+});
+
+test("an index- and trigger-less base (as decrypted backups are) merges correctly", async () => {
+	const t = 19_000_000;
+	const shared = [
+		{ chat_jid: ALICE, key_id: "S1", from_me: 1, timestamp: t + 1 },
+		{ chat_jid: BOB,   key_id: "S2", from_me: 1, timestamp: t + 2 },
+	];
+	const paths = build_diverged(
+		shared,
+		[{ chat_jid: ALICE, key_id: "A1", from_me: 0, timestamp: t + 100 }],
+		[{ chat_jid: BOB,   key_id: "B1", from_me: 0, timestamp: t + 110 }],
+	);
+	const other = new Database(paths.other);
+	// Receipts the other device holds for a shared message: the diff-merge
+	// path, which must not depend on the base having WhatsApp's indexes.
+	add_receipt(other, "S1", CAROL, t + 20);
+	add_receipt(other, "B1", CAROL, t + 120);
+	other.close();
+	const base = new Database(paths.base);
+	add_receipt(base, "S2", CAROL, t + 21);
+	const droppable = base.prepare(
+		`SELECT name, type FROM sqlite_master WHERE type IN ('index', 'trigger') AND sql IS NOT NULL`,
+	).all() as { name: string; type: string }[];
+	for (const d of droppable) {
+		base.exec(`DROP ${d.type.toUpperCase()} "${d.name.replaceAll(`"`, `""`)}"`);
+	}
+	base.close();
+
+	const out = await run_merge(paths);
+	const db = new Database(out, { readonly: true });
+	expect(chat_keys_in_display_order(db, ALICE)).toEqual(["S1", "A1"]);
+	expect(chat_keys_in_display_order(db, BOB)).toEqual(["S2", "B1"]);
+	const receipts = db.prepare(
+		`SELECT m.key_id FROM receipt_user r JOIN message m ON m._id = r.message_row_id ORDER BY m.key_id`,
+	).all() as { key_id: string }[];
+	expect(receipts.map((r) => r.key_id)).toEqual(["B1", "S1", "S2"]);
+	db.close();
+});
+
 test("merge is idempotent when the other db has nothing new", async () => {
 	const t = 3_000_000;
 	const shared = [

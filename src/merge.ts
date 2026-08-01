@@ -219,6 +219,14 @@ function quote_path(path: string): string {
 }
 
 /**
+ * @param t0 performance.now() at the start of the measured span.
+ * @returns Whole milliseconds elapsed since t0.
+ */
+function ms_since(t0: number): number {
+	return Math.round(performance.now() - t0);
+}
+
+/**
  * Exported so the tests can audit the rules against the schema's own
  * cascade-DELETE triggers.
  * @param column Column name to classify.
@@ -256,6 +264,8 @@ export class Merger {
 		matched_message_diffs: 0,
 	};
 	private trigger_sql: string[] = [];
+	/** Pre-merge orphan count per audited table, from snapshot_orphan_baseline. */
+	private readonly orphan_baseline = new Map<string, number>();
 	/** sqlite_master and pragma_table_info are static during a run; cache them. */
 	private readonly names_cache    = new Map<string, string[]>();
 	private readonly columns_cache  = new Map<string, string[]>();
@@ -397,7 +407,10 @@ export class Merger {
 	}
 
 	/**
-	 * Ensures temp."map_<parent>" exists.
+	 * Ensures temp."map_<parent>" exists. Alongside the old_id primary key,
+	 * new_id gets its own index: renumber_sort_ids_if_needed and fix_chats
+	 * look map rows up by new_id, and without the index those lookups scan
+	 * the whole map per message — quadratic, ~30s at 40k messages.
 	 * @param parent Table whose id space the map translates (src _id → out _id).
 	 */
 	private ensure_map(parent: string): void {
@@ -407,6 +420,9 @@ export class Merger {
 		this.db.exec(
 			`CREATE TABLE temp.${quote_ident(`map_${parent}`)} ` +
 			`(old_id INTEGER PRIMARY KEY, new_id INTEGER NOT NULL, inserted INTEGER NOT NULL)`,
+		);
+		this.db.exec(
+			`CREATE INDEX temp.${quote_ident(`map_${parent}_by_new_id`)} ON ${quote_ident(`map_${parent}`)} (new_id)`,
 		);
 		this.maps.add(parent);
 	}
@@ -597,6 +613,15 @@ export class Merger {
 				messages: this.scalar<number>(`SELECT count(*) FROM ${schema}.message`),
 				ts: this.scalar<number | null>(`SELECT max(timestamp) FROM ${schema}.message`),
 			}));
+			const indexes = this.scalar<number>(
+				`SELECT count(*) FROM ${schema}.sqlite_master WHERE type = 'index' AND sql IS NOT NULL`,
+			);
+			if (indexes === 0) {
+				// Backup-decrypted databases carry no secondary indexes or
+				// triggers (the app rebuilds them on restore); the merge only
+				// relies on its own temp indexes, so this is informational.
+				log.info("{schema} has no secondary indexes (typical for a backup-decrypted database)", { schema });
+			}
 		}
 	}
 
@@ -1133,6 +1158,48 @@ export class Merger {
 	}
 
 	/**
+	 * Builds temp.diff_keys for a DIFF_MERGE_TABLES table: one row per src row
+	 * whose anchor is mapped (shared or new), carrying the row's remapped key
+	 * columns; rows whose key the base already has are then deleted. This
+	 * replaces a correlated NOT EXISTS against main whose probe went quadratic
+	 * whenever main lacked a usable index — guaranteed on backup-decrypted
+	 * bases, which carry no secondary indexes at all (8+ minutes on a real
+	 * receipt_device). Materializing the keys under our own temp index and
+	 * pinning the join order makes the anti-join linear regardless of the base
+	 * schema.
+	 * @param table Diff-merged satellite table.
+	 * @param anchor_column The table's anchor ref column.
+	 * @param amap SQL name of the anchor's id map.
+	 * @param diff_key The app's UNIQUE key columns for the table.
+	 * @returns SQL filter over src alias `x` selecting the rows to copy.
+	 */
+	private materialize_diff_candidates(table: string, anchor_column: string, amap: string, diff_key: readonly string[]): string {
+		const t = quote_ident(table);
+		const keys = diff_key.map((_, i) => `k${i}`);
+		this.db.exec(`DROP TABLE IF EXISTS temp.diff_keys`);
+		// INTEGER affinity on the key columns is load-bearing: without it the
+		// planner will not probe diff_keys_by_key (affinity mismatch against
+		// the INTEGER ref columns) and the DELETE below degrades to a scan of
+		// diff_keys per base row. All diff keys are integer row-id refs.
+		this.db.exec(`CREATE TABLE temp.diff_keys (src_rowid INTEGER PRIMARY KEY, ${keys.map((k) => `${k} INTEGER`).join(", ")})`);
+		this.db.exec(
+			`INSERT INTO temp.diff_keys ` +
+			`SELECT x.rowid, ${diff_key.map((c) => this.remap_expr(c).expr).join(", ")} FROM src.${t} x ` +
+			`WHERE x.${quote_ident(anchor_column)} IN (SELECT old_id FROM ${amap})`,
+		);
+		this.db.exec(`CREATE INDEX temp.diff_keys_by_key ON diff_keys (${keys.join(", ")})`);
+		// CROSS JOIN pins the join order: scan the base table once, probe our
+		// indexed temp keys; the planner must not be free to pick the reverse
+		// order, whose inner side would be the possibly-index-less base.
+		const probe = diff_key.map((c, i) => `dk.${keys[i]} IS d.${quote_ident(c)}`).join(" AND ");
+		this.db.exec(
+			`DELETE FROM temp.diff_keys WHERE src_rowid IN ` +
+			`(SELECT dk.src_rowid FROM main.${t} d CROSS JOIN temp.diff_keys dk WHERE ${probe})`,
+		);
+		return `x.rowid IN (SELECT src_rowid FROM temp.diff_keys)`;
+	}
+
+	/**
 	 * Copies the satellite rows belonging to newly inserted anchor rows, with
 	 * every recognized ref column remapped. Tables owning an id column (`_id`
 	 * or another non-ref INTEGER PRIMARY KEY) get fresh ids and an id map so
@@ -1141,10 +1208,12 @@ export class Merger {
 	 * @param table Satellite table (present in both databases).
 	 */
 	copy_satellite(table: string): void {
+		const t0 = performance.now();
 		const t = quote_ident(table);
 		const columns = this.common_columns(table);
 		const anchor = this.anchors.get(table);
 		A(anchor !== undefined, `satellite ${table} lost its anchor`);
+		log.debug("satellite {table}: examining", { table });
 		const own_id = this.own_id_column(table);
 		const id_column = own_id !== undefined && columns.includes(own_id) ? own_id : undefined;
 		if (id_column !== undefined) {
@@ -1167,10 +1236,11 @@ export class Merger {
 		// base lacks that (anchor, recipient) key.
 		const candidates = diff_key === undefined
 			? `x.${quote_ident(anchor.column)} IN (SELECT old_id FROM ${amap} WHERE inserted = 1)`
-			: `x.${quote_ident(anchor.column)} IN (SELECT old_id FROM ${amap}) AND NOT EXISTS ` +
-			  `(SELECT 1 FROM main.${t} d WHERE ${diff_key.map((c) => `d.${quote_ident(c)} IS ${this.remap_expr(c).expr}`).join(" AND ")})`;
+			: this.materialize_diff_candidates(table, anchor.column, amap, diff_key);
 		const total = this.scalar<number>(`SELECT count(*) FROM src.${t} x WHERE ${candidates}`);
 		if (total === 0) {
+			this.db.exec(`DROP TABLE IF EXISTS temp.diff_keys`);
+			log.debug("satellite {table}: nothing to copy ({ms} ms)", () => ({ table, ms: ms_since(t0) }));
 			return;
 		}
 		this.warn_dangling_refs(table, columns, candidates);
@@ -1205,16 +1275,17 @@ export class Merger {
 				)
 				.run().changes;
 		}
+		this.db.exec(`DROP TABLE IF EXISTS temp.diff_keys`);
 		A.eq(inserted + skipped, total, `satellite ${table}: inserted ${inserted} + skipped ${skipped} != ${total} candidate rows`);
 		this.report.tables.set(table, { inserted, matched: 0, skipped });
 		if (skipped > 0) {
-			log.info("satellite {table}: inserted {inserted} rows, skipped {skipped} orphaned (anchor {anchor})", {
-				table, inserted, skipped, anchor: anchor.column,
-			});
+			log.info("satellite {table}: inserted {inserted} rows, skipped {skipped} orphaned (anchor {anchor}, {ms} ms)", () => ({
+				table, inserted, skipped, anchor: anchor.column, ms: ms_since(t0),
+			}));
 		} else {
-			log.info("satellite {table}: inserted {inserted} rows (anchor {anchor})", {
-				table, inserted, anchor: anchor.column,
-			});
+			log.info("satellite {table}: inserted {inserted} rows (anchor {anchor}, {ms} ms)", () => ({
+				table, inserted, anchor: anchor.column, ms: ms_since(t0),
+			}));
 		}
 	}
 
@@ -1232,6 +1303,7 @@ export class Merger {
 	 * internals are unaudited.
 	 */
 	renumber_sort_ids_if_needed(): void {
+		log.debug("checking whether inserted messages interleave with the base tail");
 		const out_of_order = this.scalar<number>(
 			`WITH pre AS (` +
 			`  SELECT max(d.timestamp) AS latest FROM main.message d ` +
@@ -1341,7 +1413,61 @@ export class Merger {
 		}
 	}
 
-	/** Post-merge invariant checks; throws MergeError on any violation. */
+	/**
+	 * @param table Table to audit for rows pointing at missing messages.
+	 * @returns The message-ref column the audit checks, or undefined when the
+	 *          table has none (or is one whose refs are not message ids).
+	 */
+	private audit_column(table: string): string | undefined {
+		if (table === "message" || table === "jid_map") {
+			return undefined;
+		}
+		return this.common_columns(table).find((c) => ref_parent_of(c) === "message");
+	}
+
+	/**
+	 * @param table Table present in main.
+	 * @param column Message-ref column of that table.
+	 * @returns Rows whose positive ref hits no main.message row.
+	 */
+	private count_message_orphans(table: string, column: string): number {
+		return this.scalar<number>(
+			`SELECT count(*) FROM main.${quote_ident(table)} x ` +
+			`WHERE x.${quote_ident(column)} > 0 AND NOT EXISTS (SELECT 1 FROM main.message m WHERE m._id = x.${quote_ident(column)})`,
+		);
+	}
+
+	/**
+	 * Records, for every table audit() may check, how many rows point at
+	 * nonexistent messages before anything is merged. Real bases contain such
+	 * orphans (leftovers of deleted messages, like the other db's orphans),
+	 * and the audit must not blame them on the merge. Runs before the first
+	 * insert.
+	 */
+	snapshot_orphan_baseline(): void {
+		for (const table of this.table_names("main")) {
+			if (!this.both_have(table) || SKIP_TABLES.has(table) || SKIP_PATTERNS.some((p) => p.test(table))) {
+				continue;
+			}
+			const column = this.audit_column(table);
+			if (column === undefined) {
+				continue;
+			}
+			const n = this.count_message_orphans(table, column);
+			if (n > 0) {
+				this.orphan_baseline.set(table, n);
+				log.info("table {table}.{column}: {n} rows already orphaned in the base before the merge; the audit will ignore them", {
+					table, column, n,
+				});
+			}
+		}
+	}
+
+	/**
+	 * Post-merge invariant checks; throws MergeError on any violation. Orphan
+	 * counts are compared against the pre-merge baseline: the invariant is
+	 * that the merge does not *create* orphans, not that the base was clean.
+	 */
 	audit(): void {
 		const dup = this.scalar<number>(
 			`SELECT count(*) FROM (SELECT 1 FROM main.message ` +
@@ -1349,26 +1475,23 @@ export class Merger {
 		);
 		A.eq(dup, 0, "duplicate message keys after merge");
 		for (const [table, r] of this.report.tables) {
-			if (r.inserted === 0 || table === "message" || table === "jid_map") {
+			if (r.inserted === 0) {
 				continue;
 			}
-			const anchor = this.common_columns(table).find((c) => ref_parent_of(c) === "message");
+			const anchor = this.audit_column(table);
 			if (anchor === undefined) {
 				continue;
 			}
-			const orphans = this.scalar<number>(
-				`SELECT count(*) FROM main.${quote_ident(table)} x ` +
-				`WHERE x.${quote_ident(anchor)} > 0 AND NOT EXISTS (SELECT 1 FROM main.message m WHERE m._id = x.${quote_ident(anchor)})`,
-			);
+			const orphans = this.count_message_orphans(table, anchor) - (this.orphan_baseline.get(table) ?? 0);
 			if (orphans > 0) {
-				throw new MergeError(`${table}.${anchor}: ${orphans} rows point at nonexistent messages after merge`);
+				throw new MergeError(`${table}.${anchor}: ${orphans} merged rows point at nonexistent messages`);
 			}
 		}
 		const check = this.scalar<string>(`PRAGMA main.integrity_check`);
 		if (check !== "ok") {
 			throw new MergeError(`merged database failed integrity_check: ${check}`);
 		}
-		log.info("audit passed: keys unique, no orphans, integrity ok");
+		log.info("audit passed: keys unique, no new orphans, integrity ok");
 	}
 
 	// ------------------------------------------------------------------
@@ -1389,6 +1512,7 @@ export class Merger {
 			this.db.exec("BEGIN IMMEDIATE");
 			try {
 				this.drop_triggers();
+				this.snapshot_orphan_baseline();
 				this.merge_jid();
 				this.merge_chat();
 				this.merge_group_participant_user();
