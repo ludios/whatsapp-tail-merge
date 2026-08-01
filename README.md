@@ -79,7 +79,20 @@ judgement call.
 Encrypted `.crypt15` backups are decrypted/re-encrypted with
 [wa-crypt-tools](https://github.com/ElDavoo/wa-crypt-tools) (`wadecrypt` /
 `waencrypt` with the 64-hex-digit backup key). Media files are plain files —
-merge the `Media/` directories by copying. Prior art this borrows from:
+merge the `Media/` directories by copying.
+
+In a full app-data pull from a (rooted) device, the already-decrypted
+database is `com.whatsapp/databases/msgstore.db` — but with WhatsApp's
+multi-account feature (Settings → Account list, on Android since late 2023)
+that path holds only the primary account. Every account added later gets an
+isolated private tree of its own, including
+`com.whatsapp/accounts/<id>/databases/msgstore.db` (numeric ids such as
+`1001`), so a pull can contain several msgstore.db files for different phone
+numbers. Merge only databases belonging to the same account; to check which
+is which, compare message counts, newest timestamps, and top chats — e.g.
+`sqlite3 "file:msgstore.db?mode=ro&immutable=1" "SELECT COUNT(*),
+datetime(MAX(timestamp)/1000,'unixepoch') FROM message;"`. A file of only
+~3 MB is roughly the empty schema: an account that saw little or no use. Prior art this borrows from:
 [natario1/whatsapp-database-merger](https://github.com/natario1/whatsapp-database-merger),
 [WhatsApp-Db-Merger](https://github.com/salozubz/WhatsApp-Db-Merger),
 SenCodeMaker's SQL fork, and
